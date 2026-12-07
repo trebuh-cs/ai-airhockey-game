@@ -10,32 +10,79 @@ use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
 
 use crate::nn::{BrainFile, GenerationMetrics, NeuralNet};
-use crate::physics::{AirHockeyEnv, ScriptedBot, Side, FIXED_DT, GOAL_HALF_H, HALF_W};
+use crate::physics::{
+    AirHockeyEnv, ScriptedBot, Side, Vec2, FIXED_DT, GOAL_HALF_H, HALF_H, HALF_W, PUCK_RADIUS,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrainingSpeedPreset {
+    Rapid,    // Maximum learning speed: compact rollouts, aggressive Adam LR (~80-120 gen/s)
+    Balanced, // Fast & strong generalizer (~50-75 gen/s)
+    Precision, // Larger batch + longer rallies for peak Pro/Apex skill (~25-40 gen/s)
+}
+
+impl TrainingSpeedPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            TrainingSpeedPreset::Rapid => "RAPID",
+            TrainingSpeedPreset::Balanced => "BALANCED",
+            TrainingSpeedPreset::Precision => "PRECISION",
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct TrainerConfig {
-    pub population_size: usize,
-    pub elite_fraction: f32,
-    pub base_sigma: f32,
-    pub mutation_rate: f32,
-    pub match_ticks: u32,
+    pub speed_preset: TrainingSpeedPreset,
+    pub population_size: usize, // Total rollouts (rounded to even number of antithetic pairs)
+    pub learning_rate: f32,     // Adam step size for OpenAI-ES
+    pub base_sigma: f32,        // Exploration noise std-dev
+    pub match_ticks: u32,       // Ticks per scenario bout
     pub matches_per_eval: usize,
     pub self_play_ratio: f32,
     pub adaptive_sigma: bool,
 }
 
+impl TrainerConfig {
+    pub fn from_preset(preset: TrainingSpeedPreset) -> Self {
+        match preset {
+            TrainingSpeedPreset::Rapid => Self {
+                speed_preset: preset,
+                population_size: 64, // 32 antithetic pairs
+                learning_rate: 0.085,
+                base_sigma: 0.12,
+                match_ticks: 220,
+                matches_per_eval: 5,
+                self_play_ratio: 0.35,
+                adaptive_sigma: true,
+            },
+            TrainingSpeedPreset::Balanced => Self {
+                speed_preset: preset,
+                population_size: 96, // 48 antithetic pairs
+                learning_rate: 0.065,
+                base_sigma: 0.10,
+                match_ticks: 280,
+                matches_per_eval: 6,
+                self_play_ratio: 0.40,
+                adaptive_sigma: true,
+            },
+            TrainingSpeedPreset::Precision => Self {
+                speed_preset: preset,
+                population_size: 128, // 64 antithetic pairs
+                learning_rate: 0.045,
+                base_sigma: 0.08,
+                match_ticks: 360,
+                matches_per_eval: 6,
+                self_play_ratio: 0.50,
+                adaptive_sigma: true,
+            },
+        }
+    }
+}
+
 impl Default for TrainerConfig {
     fn default() -> Self {
-        Self {
-            population_size: 96,
-            elite_fraction: 0.08,
-            base_sigma: 0.14,
-            mutation_rate: 0.28,
-            match_ticks: 480, // 8 seconds of fast-paced game time per bout
-            matches_per_eval: 4,
-            self_play_ratio: 0.45,
-            adaptive_sigma: true,
-        }
+        Self::from_preset(TrainingSpeedPreset::Rapid)
     }
 }
 
@@ -50,6 +97,8 @@ pub struct TrainingSnapshot {
     pub elo: f32,
     pub best_fitness: f32,
     pub benchmark_win_rate: f32,
+    pub avg_goals_for: f32,
+    pub avg_goals_against: f32,
     pub gens_per_sec: f32,
     pub matches_per_sec: f32,
     pub current_sigma: f32,
@@ -58,12 +107,28 @@ pub struct TrainingSnapshot {
     pub version: u64,
 }
 
+#[derive(Clone, Copy)]
 struct EvalStats {
     fitness: f32,
     goals_for: f32,
     goals_against: f32,
     touches: f32,
     saves: f32,
+}
+
+#[derive(Clone)]
+enum ScenarioOpponent {
+    Scripted(ScriptedBot),
+    HofIdx(usize),
+}
+
+#[derive(Clone)]
+struct ScenarioSpec {
+    puck_pos: Vec2,
+    puck_vel: Vec2,
+    left_y: f32,
+    right_y: f32,
+    opponent: ScenarioOpponent,
 }
 
 pub struct TrainerHandle {
@@ -80,6 +145,7 @@ impl TrainerHandle {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let config_arc = Arc::new(Mutex::new(config.clone()));
 
+        let last_m = brain.history.last();
         let initial_snapshot = TrainingSnapshot {
             brain_id: brain.id.clone(),
             champion: brain.net.clone(),
@@ -90,10 +156,12 @@ impl TrainerHandle {
             elo: brain.elo,
             best_fitness: brain.best_fitness,
             benchmark_win_rate: brain.benchmark_win_rate,
+            avg_goals_for: last_m.map(|m| m.avg_goals_for).unwrap_or(0.0),
+            avg_goals_against: last_m.map(|m| m.avg_goals_against).unwrap_or(0.0),
             gens_per_sec: 0.0,
             matches_per_sec: 0.0,
             current_sigma: config.base_sigma,
-            curriculum_level: ((brain.elo - 950.0) / 700.0).clamp(0.25, 0.95),
+            curriculum_level: ((brain.elo - 920.0) / 760.0).clamp(0.22, 0.96),
             history: brain.history.clone(),
             version: 0,
         };
@@ -151,6 +219,8 @@ impl Drop for TrainerHandle {
     }
 }
 
+/// High-speed Antithetic OpenAI-ES + Adam optimizer with Common Random Numbers (CRN),
+/// centered rank fitness shaping, progressive curriculum, and Hall-of-Fame self-play.
 fn trainer_loop(
     seed_brain: BrainFile,
     running: Arc<AtomicBool>,
@@ -159,169 +229,210 @@ fn trainer_loop(
     snapshot_arc: Arc<Mutex<TrainingSnapshot>>,
 ) {
     let mut rng = SmallRng::from_os_rng();
-    let cfg0 = config_arc.lock().unwrap().clone();
-    let layer_sizes = seed_brain.net.layer_sizes();
 
-    // Initialize population around the loaded brain (or fresh diversity if gen == 0)
-    let mut population = build_initial_population(
-        &seed_brain.net,
-        &layer_sizes,
-        seed_brain.generation > 0,
-        cfg0.population_size,
-        cfg0.base_sigma,
-        &mut rng,
-    );
+    let mut center_net = seed_brain.net.clone();
+    let mut theta = center_net.to_flat_params();
+    let dim = theta.len();
+
+    // Adam optimizer moments
+    let mut adam_m = vec![0.0_f32; dim];
+    let mut adam_v = vec![0.0_f32; dim];
+    let mut adam_step: u64 = 0;
 
     let mut generation = seed_brain.generation;
     let mut total_matches = seed_brain.total_matches;
     let mut hall_of_fame = seed_brain.hall_of_fame.clone();
     if hall_of_fame.is_empty() && generation > 0 {
-        hall_of_fame.push(seed_brain.net.clone());
+        hall_of_fame.push(center_net.clone());
     }
+
     let mut best_ever_elo = seed_brain.elo;
+    let mut best_champion_net = center_net.clone();
+    let mut best_champion_theta = theta.clone();
+    let mut dip_streak: u32 = 0;
     let mut current_elo = seed_brain.elo;
     let mut current_bench_wr = seed_brain.benchmark_win_rate;
-    let mut current_sigma = cfg0.base_sigma;
-    let mut stagnation_gens: u32 = 0;
-    let mut prev_best_fit = f32::NEG_INFINITY;
     let mut history = seed_brain.history;
     let mut version: u64 = 0;
-
     let mut smoothed_gps = 0.0_f32;
 
     while !stop_flag.load(Ordering::Relaxed) {
         if !running.load(Ordering::Relaxed) {
-            thread::sleep(std::time::Duration::from_millis(30));
+            thread::sleep(std::time::Duration::from_millis(25));
             continue;
         }
 
         let gen_start = Instant::now();
         let cfg = config_arc.lock().unwrap().clone();
-
-        // Adjust population size dynamically if user changed it
-        if population.len() != cfg.population_size {
-            let champ = population
-                .first()
-                .cloned()
-                .unwrap_or_else(|| seed_brain.net.clone());
-            population = build_initial_population(
-                &champ,
-                &layer_sizes,
-                true,
-                cfg.population_size,
-                current_sigma,
-                &mut rng,
-            );
-        }
-
         generation += 1;
-        let curriculum_level = ((current_elo - 960.0) / 720.0).clamp(0.24, 0.94);
-        let gen_seed: u64 = rng.random();
-        let hof_snapshot = hall_of_fame.clone();
+        adam_step += 1;
 
-        // Parallel evaluation across all CPU cores via rayon!
-        let eval_results: Vec<EvalStats> = population
+        // Progressive opponent curriculum scaled cleanly by real benchmark Elo
+        let curriculum_level = ((current_elo - 880.0) / 820.0).clamp(0.20, 0.95);
+        let sigma = if cfg.adaptive_sigma {
+            // Slightly broader exploration early, tighter refinement at high Elo
+            (cfg.base_sigma * (1.15 - 0.55 * curriculum_level)).clamp(0.035, 0.22)
+        } else {
+            cfg.base_sigma
+        };
+
+        // 1. Build ONE shared batch of scenarios for this generation (Common Random Numbers!)
+        // Every candidate faces the EXACT same serves/opponents -> zero luck noise!
+        let scenarios = build_scenario_batch(
+            cfg.matches_per_eval.max(2),
+            curriculum_level,
+            hall_of_fame.len(),
+            cfg.self_play_ratio,
+            &mut rng,
+        );
+
+        // 2. Generate antithetic Gaussian perturbation pairs (theta + sigma*eps, theta - sigma*eps)
+        let num_pairs = (cfg.population_size / 2).max(8);
+        let pair_seeds: Vec<u64> = (0..num_pairs).map(|_| rng.random()).collect();
+        let hof_ref = &hall_of_fame;
+        let center_ref = &center_net;
+
+        // 3. Evaluate all antithetic pairs in parallel across all CPU cores via rayon!
+        let pair_results: Vec<(Vec<f32>, EvalStats, EvalStats)> = pair_seeds
             .par_iter()
-            .enumerate()
-            .map(|(idx, net)| {
-                let mut local_rng = SmallRng::seed_from_u64(
-                    gen_seed.wrapping_add((idx as u64).wrapping_mul(0x9E3779B97F4A7C15)),
-                );
-                evaluate_genome(
-                    net,
-                    &hof_snapshot,
-                    curriculum_level,
-                    generation,
-                    &cfg,
-                    &mut local_rng,
-                )
+            .map(|&seed| {
+                let mut prng = SmallRng::seed_from_u64(seed);
+                let mut eps = Vec::with_capacity(dim);
+                for _ in 0..dim {
+                    eps.push(sample_standard_normal(&mut prng));
+                }
+                let net_pos = center_ref.clone_perturbed(&eps, sigma);
+                let net_neg = center_ref.clone_perturbed(&eps, -sigma);
+                let stats_pos =
+                    evaluate_on_batch(&net_pos, &scenarios, hof_ref, cfg.match_ticks, generation);
+                let stats_neg =
+                    evaluate_on_batch(&net_neg, &scenarios, hof_ref, cfg.match_ticks, generation);
+                (eps, stats_pos, stats_neg)
             })
             .collect();
 
-        let matches_this_gen = (population.len() * cfg.matches_per_eval) as u64;
+        let total_rollouts = num_pairs * 2;
+        let matches_this_gen = (total_rollouts * scenarios.len()) as u64;
         total_matches += matches_this_gen;
 
-        // Rank population by fitness descending
-        let mut order: Vec<usize> = (0..population.len()).collect();
-        order.sort_by(|&a, &b| {
-            eval_results[b]
-                .fitness
-                .partial_cmp(&eval_results[a].fitness)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        let best_idx = order[0];
-        let champion = population[best_idx].clone();
-        let best_fit = eval_results[best_idx].fitness;
-
-        let n = order.len().max(1);
-        let top10_count = (n / 10).max(1);
-        let top10_fit: f32 = order[..top10_count]
-            .iter()
-            .map(|&i| eval_results[i].fitness)
-            .sum::<f32>()
-            / top10_count as f32;
-        let mean_fit: f32 = eval_results.iter().map(|e| e.fitness).sum::<f32>() / n as f32;
-        let min_fit = eval_results[*order.last().unwrap()].fitness;
-
-        let avg_gf: f32 = eval_results.iter().map(|e| e.goals_for).sum::<f32>() / n as f32;
-        let avg_ga: f32 = eval_results.iter().map(|e| e.goals_against).sum::<f32>() / n as f32;
-        let avg_touches: f32 = eval_results.iter().map(|e| e.touches).sum::<f32>() / n as f32;
-        let avg_saves: f32 = eval_results.iter().map(|e| e.saves).sum::<f32>() / n as f32;
-
-        // Measure population diversity (average parameter distance from champion across sample)
-        let div_sample = n.min(20);
-        let mut div_sum = 0.0_f32;
-        for &i in order.iter().skip(1).take(div_sample) {
-            div_sum += champion.param_distance(&population[i]);
+        // 4. Centered rank transformation (robust OpenAI-ES fitness shaping)
+        let mut flat_fits = Vec::with_capacity(total_rollouts);
+        for (_, sp, sn) in &pair_results {
+            flat_fits.push(sp.fitness);
+            flat_fits.push(sn.fitness);
         }
-        let diversity = if div_sample > 1 {
-            div_sum / (div_sample - 1) as f32
-        } else {
-            0.0
-        };
+        let centered_ranks = compute_centered_ranks(&flat_fits);
 
-        // Run standardized benchmark every 4 generations (and on gen 1) for honest Elo curve
-        if generation == 1 || generation % 4 == 0 {
-            let (bench_elo, bench_wr) = run_benchmark_elo(&champion);
-            // Smooth Elo slightly so the graph is responsive yet clean
-            if generation == 1 {
-                current_elo = bench_elo;
-            } else {
-                current_elo = current_elo * 0.45 + bench_elo * 0.55;
-            }
-            current_bench_wr = bench_wr;
-
-            // Archive strong milestones into Hall of Fame (max 8 snapshots)
-            if current_elo > best_ever_elo + 22.0 || (hall_of_fame.len() < 4 && generation % 12 == 0)
-            {
-                best_ever_elo = best_ever_elo.max(current_elo);
-                hall_of_fame.push(champion.clone());
-                if hall_of_fame.len() > 8 {
-                    // Keep oldest milestone + most recent strong snapshots
-                    hall_of_fame.remove(1);
+        // 5. Compute antithetic gradient estimate
+        let mut grad = vec![0.0_f32; dim];
+        let norm_factor = 1.0 / (num_pairs as f32 * sigma.max(1e-4));
+        for (pair_idx, (eps, _, _)) in pair_results.iter().enumerate() {
+            let r_pos = centered_ranks[pair_idx * 2];
+            let r_neg = centered_ranks[pair_idx * 2 + 1];
+            let diff = (r_pos - r_neg) * norm_factor;
+            if diff.abs() > 1e-8 {
+                for j in 0..dim {
+                    grad[j] += diff * eps[j];
                 }
             }
         }
 
-        // Adaptive sigma schedule
-        if best_fit > prev_best_fit + 3.0 {
-            prev_best_fit = best_fit;
-            stagnation_gens = 0;
-        } else {
-            stagnation_gens += 1;
+        // Light L2 weight decay keeps weights crisp, bounded, and prevents saturation
+        let weight_decay = 0.0025_f32;
+        for j in 0..dim {
+            grad[j] -= weight_decay * theta[j];
         }
 
-        if cfg.adaptive_sigma {
-            if stagnation_gens > 18 {
-                current_sigma = (current_sigma * 1.18).min(cfg.base_sigma * 2.2);
-                stagnation_gens = 0;
+        // 6. Adam gradient ascent step on theta
+        let beta1 = 0.9_f32;
+        let beta2 = 0.999_f32;
+        let eps_adam = 1e-8_f32;
+        let bc1 = 1.0 - beta1.powi(adam_step.min(10_000) as i32);
+        let bc2 = 1.0 - beta2.powi(adam_step.min(10_000) as i32);
+        let lr = cfg.learning_rate * (1.0 - 0.35 * curriculum_level).max(0.45);
+
+        let mut step_norm_sq = 0.0_f32;
+        for j in 0..dim {
+            let g = grad[j];
+            adam_m[j] = beta1 * adam_m[j] + (1.0 - beta1) * g;
+            adam_v[j] = beta2 * adam_v[j] + (1.0 - beta2) * g * g;
+            let m_hat = adam_m[j] / bc1;
+            let v_hat = adam_v[j] / bc2;
+            let delta = lr * m_hat / (v_hat.sqrt() + eps_adam);
+            theta[j] = (theta[j] + delta).clamp(-4.8, 4.8);
+            step_norm_sq += delta * delta;
+        }
+        center_net.load_flat_params(&theta);
+
+        // Gather rich generation telemetry
+        let mut sorted_fits = flat_fits.clone();
+        sorted_fits.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+        let best_fit = sorted_fits[0];
+        let top10_n = (total_rollouts / 10).max(1);
+        let top10_fit: f32 = sorted_fits[..top10_n].iter().sum::<f32>() / top10_n as f32;
+        let mean_fit: f32 = flat_fits.iter().sum::<f32>() / total_rollouts as f32;
+        let min_fit = *sorted_fits.last().unwrap();
+
+        let mut gf_sum = 0.0_f32;
+        let mut ga_sum = 0.0_f32;
+        let mut touch_sum = 0.0_f32;
+        let mut save_sum = 0.0_f32;
+        for (_, sp, sn) in &pair_results {
+            gf_sum += sp.goals_for + sn.goals_for;
+            ga_sum += sp.goals_against + sn.goals_against;
+            touch_sum += sp.touches + sn.touches;
+            save_sum += sp.saves + sn.saves;
+        }
+        let inv_r = 1.0 / total_rollouts as f32;
+        let avg_gf = gf_sum * inv_r;
+        let avg_ga = ga_sum * inv_r;
+        let avg_touches = touch_sum * inv_r;
+        let avg_saves = save_sum * inv_r;
+
+        // Effective step magnitude / exploration spread metric
+        let diversity = (step_norm_sq / dim as f32).sqrt() * 10.0 + sigma;
+
+        // 7. Honest standardized benchmark every 5 generations (and gen 1)
+        if generation == 1 || generation % 5 == 0 {
+            let (bench_elo, bench_wr, _, _) = run_benchmark_elo(&center_net);
+            if generation == 1 {
+                current_elo = bench_elo;
+                best_ever_elo = bench_elo;
+                best_champion_net = center_net.clone();
+                best_champion_theta = theta.clone();
             } else {
-                let target_sigma = (cfg.base_sigma * (1.0 - 0.45 * curriculum_level)).max(0.045);
-                current_sigma = current_sigma * 0.985 + target_sigma * 0.015;
+                current_elo = current_elo * 0.30 + bench_elo * 0.70;
             }
-        } else {
-            current_sigma = cfg.base_sigma;
+            current_bench_wr = bench_wr;
+
+            // Preserve peak benchmarked champion so noisy steps never regress the saved brain
+            if bench_elo >= best_ever_elo {
+                let prev_best = best_ever_elo;
+                best_ever_elo = bench_elo;
+                best_champion_net = center_net.clone();
+                best_champion_theta = theta.clone();
+                dip_streak = 0;
+
+                if bench_elo > prev_best + 22.0 || hall_of_fame.len() < 4 {
+                    hall_of_fame.push(center_net.clone());
+                    if hall_of_fame.len() > 8 {
+                        hall_of_fame.remove(1);
+                    }
+                }
+            } else if bench_elo < best_ever_elo - 45.0 {
+                dip_streak += 1;
+                // Soft trust-region pullback if Adam overshoots into a valley wall
+                if dip_streak >= 2 {
+                    for j in 0..dim {
+                        theta[j] = theta[j] * 0.55 + best_champion_theta[j] * 0.45;
+                        adam_m[j] *= 0.5;
+                    }
+                    center_net.load_flat_params(&theta);
+                    dip_streak = 0;
+                }
+            } else {
+                dip_streak = 0;
+            }
         }
 
         let elapsed = gen_start.elapsed().as_secs_f32().max(0.0005);
@@ -345,13 +456,12 @@ fn trainer_loop(
             avg_touches,
             avg_saves,
             population_diversity: diversity,
-            mutation_sigma: current_sigma,
+            mutation_sigma: sigma,
             curriculum_level,
             gens_per_sec: smoothed_gps,
         };
 
         history.push(metrics);
-        // Cap in-memory history gracefully while preserving full long-run resolution via stride decimation if huge
         if history.len() > 4000 {
             let mut compacted = Vec::with_capacity(2200);
             for (i, item) in history.iter().enumerate() {
@@ -366,143 +476,156 @@ fn trainer_loop(
             history = compacted;
         }
 
-        // Collect top elites for live parallel arena preview
-        let top_elites: Vec<NeuralNet> = order
-            .iter()
-            .take(9)
-            .map(|&i| population[i].clone())
-            .collect();
+        // Build top elites for the 4x / 9x live parallel arenas preview
+        // Center net is #0, plus the top-performing perturbed variants from this generation!
+        let mut ranked_candidates: Vec<(f32, usize, bool)> = Vec::with_capacity(total_rollouts);
+        for (pi, (_, sp, sn)) in pair_results.iter().enumerate() {
+            ranked_candidates.push((sp.fitness, pi, true));
+            ranked_candidates.push((sn.fitness, pi, false));
+        }
+        ranked_candidates
+            .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
-        // Publish snapshot to UI
+        let mut top_elites = Vec::with_capacity(9);
+        top_elites.push(best_champion_net.clone());
+        for &(_, pi, is_pos) in ranked_candidates.iter().take(8) {
+            let s = if is_pos { sigma } else { -sigma };
+            top_elites.push(center_net.clone_perturbed(&pair_results[pi].0, s));
+        }
+
         version += 1;
         if let Ok(mut snap) = snapshot_arc.lock() {
-            snap.champion = champion.clone();
+            snap.champion = best_champion_net.clone();
             snap.top_elites = top_elites;
             snap.hall_of_fame = hall_of_fame.clone();
             snap.generation = generation;
             snap.total_matches = total_matches;
-            snap.elo = current_elo;
+            snap.elo = best_ever_elo.max(current_elo);
             snap.best_fitness = best_fit;
             snap.benchmark_win_rate = current_bench_wr;
+            snap.avg_goals_for = avg_gf;
+            snap.avg_goals_against = avg_ga;
             snap.gens_per_sec = smoothed_gps;
             snap.matches_per_sec = smoothed_gps * matches_this_gen as f32;
-            snap.current_sigma = current_sigma;
+            snap.current_sigma = sigma;
             snap.curriculum_level = curriculum_level;
             snap.history = history.clone();
             snap.version = version;
         }
-
-        // Breed next generation
-        let mut next_pop = Vec::with_capacity(cfg.population_size);
-        let elite_count = ((cfg.population_size as f32 * cfg.elite_fraction).round() as usize)
-            .clamp(2, cfg.population_size / 3);
-
-        // 1. Elitism (untouched survivors)
-        for &i in order.iter().take(elite_count) {
-            next_pop.push(population[i].clone());
-        }
-
-        // 2. Fine-tuned direct offspring of champion (local hill-climbing boost)
-        let champ_clones = (cfg.population_size / 8).max(2);
-        for _ in 0..champ_clones {
-            if next_pop.len() >= cfg.population_size {
-                break;
-            }
-            let mut child = champion.clone();
-            child.mutate(current_sigma * 0.55, cfg.mutation_rate * 0.75, &mut rng);
-            next_pop.push(child);
-        }
-
-        // 3. Small exploratory immigrants to keep diversity alive
-        let immigrants = (cfg.population_size / 24).max(1);
-        for _ in 0..immigrants {
-            if next_pop.len() >= cfg.population_size {
-                break;
-            }
-            let mut explorer = if rng.random_bool(0.5) {
-                champion.clone()
-            } else {
-                NeuralNet::new_random(&layer_sizes, &mut rng)
-            };
-            explorer.mutate(current_sigma * 2.4, 0.55, &mut rng);
-            next_pop.push(explorer);
-        }
-
-        // 4. Tournament selection + BLX crossover + Gaussian mutation
-        let parent_pool = (cfg.population_size / 2).max(elite_count + 2).min(n);
-        while next_pop.len() < cfg.population_size {
-            let p1 = tournament_pick(&order, &eval_results, parent_pool, 4, &mut rng);
-            let p2 = tournament_pick(&order, &eval_results, parent_pool, 4, &mut rng);
-            let mut child = if rng.random_bool(0.78) {
-                NeuralNet::crossover(&population[p1], &population[p2], &mut rng)
-            } else {
-                population[p1].clone()
-            };
-            child.mutate(current_sigma, cfg.mutation_rate, &mut rng);
-            next_pop.push(child);
-        }
-
-        population = next_pop;
     }
 }
 
-fn build_initial_population(
-    seed: &NeuralNet,
-    layer_sizes: &[usize],
-    warm_start: bool,
-    pop_size: usize,
-    sigma: f32,
+fn build_scenario_batch(
+    count: usize,
+    curriculum: f32,
+    hof_len: usize,
+    self_play_ratio: f32,
     rng: &mut impl Rng,
-) -> Vec<NeuralNet> {
-    let mut pop = Vec::with_capacity(pop_size);
-    pop.push(seed.clone());
-    for i in 1..pop_size {
-        if warm_start || i < pop_size / 3 {
-            let mut c = seed.clone();
-            let scale = if warm_start {
-                sigma * (0.5 + 1.5 * (i as f32 / pop_size as f32))
-            } else {
-                0.35
-            };
-            c.mutate(scale, 0.45, rng);
-            pop.push(c);
+) -> Vec<ScenarioSpec> {
+    let mut batch = Vec::with_capacity(count);
+    for idx in 0..count {
+        let opponent = if hof_len > 0 && idx >= 3 && rng.random::<f32>() < self_play_ratio {
+            ScenarioOpponent::HofIdx(rng.random_range(0..hof_len))
         } else {
-            pop.push(NeuralNet::new_random(layer_sizes, rng));
-        }
+            let opp_skill = match idx % 3 {
+                0 => (curriculum * 0.85).clamp(0.18, 0.88),
+                1 => curriculum.clamp(0.24, 0.94),
+                _ => (curriculum * 1.05).clamp(0.30, 0.96),
+            };
+            ScenarioOpponent::Scripted(ScriptedBot {
+                skill: opp_skill,
+                aggression: (0.45 + 0.45 * opp_skill).clamp(0.4, 0.95),
+            })
+        };
+
+        let (puck_pos, puck_vel, left_y, right_y) = match idx % 6 {
+            0 => {
+                // Direct offensive opportunity on Left's half (teaches striking & aiming at goal!)
+                let py = rng.random_range(-0.30..0.30);
+                (
+                    Vec2::new(rng.random_range(-0.32..-0.08), py),
+                    Vec2::new(
+                        rng.random_range(-0.45..0.10),
+                        rng.random_range(-0.35..0.35),
+                    ),
+                    rng.random_range(-0.18..0.18),
+                    rng.random_range(-0.16..0.16),
+                )
+            }
+            1 => {
+                // Fast aimed shot toward Left's goal corners (teaches crisp goal-line defense!)
+                let target_y = rng.random_range(-GOAL_HALF_H * 0.95..GOAL_HALF_H * 0.95);
+                let start_x = rng.random_range(0.15..0.42);
+                let start_y = rng.random_range(-0.36..0.36);
+                let speed = rng.random_range(1.45..2.35);
+                let dir = Vec2::new(-HALF_W - start_x, target_y - start_y).normalized();
+                (
+                    Vec2::new(start_x, start_y),
+                    Vec2::new(dir.x * speed, dir.y * speed),
+                    rng.random_range(-0.22..0.22),
+                    0.0,
+                )
+            }
+            2 => {
+                // Angled bank-shot incoming off top/bottom cushion
+                let top = if rng.random_bool(0.5) { 1.0 } else { -1.0 };
+                (
+                    Vec2::new(rng.random_range(-0.05..0.32), top * 0.34),
+                    Vec2::new(
+                        rng.random_range(-1.55..-0.85),
+                        -top * rng.random_range(0.85..1.45),
+                    ),
+                    -top * 0.12,
+                    0.0,
+                )
+            }
+            3 => {
+                // True stationary/slow face-off drop (teaches winning live human face-offs!)
+                (
+                    Vec2::new(rng.random_range(-0.10..0.04), rng.random_range(-0.14..0.14)),
+                    Vec2::new(rng.random_range(-0.25..0.15), rng.random_range(-0.25..0.25)),
+                    0.0,
+                    0.0,
+                )
+            }
+            4 => {
+                // Corner-clearing & counter-attack setup in Left's defensive zone
+                let side_y = if rng.random_bool(0.5) { 1.0 } else { -1.0 };
+                (
+                    Vec2::new(rng.random_range(-0.65..-0.32), side_y * rng.random_range(0.22..0.42)),
+                    Vec2::new(rng.random_range(-0.5..0.3), -side_y * rng.random_range(0.2..0.6)),
+                    0.0,
+                    rng.random_range(-0.2..0.2),
+                )
+            }
+            _ => {
+                // Opponent serve & sustained rally
+                (
+                    Vec2::new(0.28, rng.random_range(-0.24..0.24)),
+                    Vec2::new(rng.random_range(-0.8..0.2), rng.random_range(-0.5..0.5)),
+                    rng.random_range(-0.15..0.15),
+                    rng.random_range(-0.15..0.15),
+                )
+            }
+        };
+
+        batch.push(ScenarioSpec {
+            puck_pos,
+            puck_vel,
+            left_y,
+            right_y,
+            opponent,
+        });
     }
-    pop
+    batch
 }
 
-#[inline]
-fn tournament_pick(
-    ranked_order: &[usize],
-    evals: &[EvalStats],
-    pool_limit: usize,
-    k: usize,
-    rng: &mut impl Rng,
-) -> usize {
-    let mut best = ranked_order[rng.random_range(0..pool_limit)];
-    for _ in 1..k {
-        let cand = ranked_order[rng.random_range(0..pool_limit)];
-        if evals[cand].fitness > evals[best].fitness {
-            best = cand;
-        }
-    }
-    best
-}
-
-enum Opponent<'a> {
-    Scripted(ScriptedBot),
-    Neural(&'a NeuralNet),
-}
-
-fn evaluate_genome(
+fn evaluate_on_batch(
     net: &NeuralNet,
+    scenarios: &[ScenarioSpec],
     hof: &[NeuralNet],
-    curriculum_level: f32,
+    match_ticks: u32,
     generation: u64,
-    cfg: &TrainerConfig,
-    rng: &mut impl Rng,
 ) -> EvalStats {
     let mut total_fit = 0.0_f32;
     let mut total_gf = 0.0_f32;
@@ -510,120 +633,126 @@ fn evaluate_genome(
     let mut total_touches = 0.0_f32;
     let mut total_saves = 0.0_f32;
 
-    let early_shaping = (1.0 - (generation as f32 / 90.0)).clamp(0.15, 1.0);
-    let m_count = cfg.matches_per_eval.max(1);
+    // Dense shaping stays helpful throughout, gently tapering so goal scoring always dominates
+    let shaping_scale = (1.0 - (generation as f32 / 260.0)).clamp(0.32, 1.0);
 
-    for m in 0..m_count {
-        let opp = if !hof.is_empty() && m >= 2 && rng.random::<f32>() < cfg.self_play_ratio {
-            let pick = rng.random_range(0..hof.len());
-            Opponent::Neural(&hof[pick])
-        } else if m % 2 == 0 {
-            Opponent::Scripted(ScriptedBot {
-                skill: curriculum_level,
-                aggression: (curriculum_level * 0.9 + 0.1).clamp(0.3, 0.95),
-            })
-        } else {
-            Opponent::Scripted(ScriptedBot {
-                skill: (curriculum_level * 0.85).clamp(0.22, 0.88),
-                aggression: 0.90,
-            })
-        };
-
+    for sc in scenarios {
         let mut env = AirHockeyEnv::new(false);
-        env.reset_training_scenario(m, rng);
+        env.reset_match();
+        env.left.pos = Vec2::new(-0.64, sc.left_y);
+        env.right.pos = Vec2::new(0.64, sc.right_y);
+        env.puck.pos = sc.puck_pos;
+        env.puck.vel = sc.puck_vel;
 
         let mut fit = 0.0_f32;
         let mut touches = 0u32;
         let mut saves = 0u32;
-        let mut strike_reward_acc = 0.0_f32;
+        let mut strike_cap = 0.0_f32;
 
-        for tick in 0..cfg.match_ticks {
+        for tick in 0..match_ticks {
             let obs_l = env.observe(Side::Left);
-            let out_l = net.forward_fast(&obs_l);
-            let vel_l = AirHockeyEnv::action_to_world_vel(Side::Left, out_l);
+            let vel_l = AirHockeyEnv::action_to_world_vel(Side::Left, net.forward_fast(&obs_l));
 
-            let vel_r = match opp {
-                Opponent::Scripted(bot) => bot.decide_vel(&env, Side::Right),
-                Opponent::Neural(opp_net) => {
-                    let obs_r = env.observe(Side::Right);
-                    let out_r = opp_net.forward_fast(&obs_r);
-                    AirHockeyEnv::action_to_world_vel(Side::Right, out_r)
+            let vel_r = match sc.opponent {
+                ScenarioOpponent::Scripted(bot) => bot.decide_vel(&env, Side::Right),
+                ScenarioOpponent::HofIdx(i) => {
+                    if let Some(opp_net) = hof.get(i) {
+                        let obs_r = env.observe(Side::Right);
+                        AirHockeyEnv::action_to_world_vel(Side::Right, opp_net.forward_fast(&obs_r))
+                    } else {
+                        ScriptedBot::CLUB.decide_vel(&env, Side::Right)
+                    }
                 }
             };
 
             let ev = env.step(vel_l, vel_r, FIXED_DT, true);
 
+            // 1. Strike quality reward (capped so it cannot stall-farm touches)
             if ev.left_hit_puck {
                 touches += 1;
-                if strike_reward_acc < 38.0 {
-                    // Reward strong forward shots aimed toward the opponent goal mouth
-                    let forward_bonus = ev.left_shot_speed * 3.8;
-                    let aim_bonus = if env.puck.vel.x > 0.35 {
-                        let t_goal = ((HALF_W - env.puck.pos.x) / env.puck.vel.x).clamp(0.0, 2.0);
-                        let y_at_goal = (env.puck.pos.y + env.puck.vel.y * t_goal).abs();
-                        if y_at_goal < GOAL_HALF_H * 1.1 {
-                            6.5
+                if env.puck.vel.x > 0.30 {
+                    if strike_cap < 42.0 {
+                        let speed_term = ev.left_shot_speed * 5.0;
+                        // Check alignment toward opponent goal mouth
+                        let t_goal =
+                            ((HALF_W - env.puck.pos.x) / env.puck.vel.x.max(0.1)).clamp(0.0, 2.0);
+                        let y_at_goal = reflect_y_local(env.puck.pos.y + env.puck.vel.y * t_goal);
+                        let aim_term = if y_at_goal.abs() < GOAL_HALF_H * 1.05 {
+                            11.0
+                        } else if y_at_goal.abs() < GOAL_HALF_H * 1.65 {
+                            4.0
                         } else {
-                            1.5
-                        }
-                    } else {
-                        0.0
-                    };
-                    let r = (1.5 + forward_bonus + aim_bonus).min(12.0);
-                    fit += r;
-                    strike_reward_acc += r;
+                            0.5
+                        };
+                        let r = (speed_term + aim_term).min(18.0);
+                        fit += r;
+                        strike_cap += r;
+                    }
+                } else if env.puck.vel.x < -0.25 {
+                    // Actively punish swatting the puck backward toward your own goal!
+                    fit -= 10.0;
                 }
             }
 
-            if ev.left_saved {
+            // 2. Defensive save reward (capped to prevent rebound jitter farming)
+            if ev.left_saved && saves < 3 {
                 saves += 1;
-                fit += 14.0;
+                fit += 22.0;
             }
 
+            // 3. Goal rewards (dominant objective!)
             if let Some(scorer) = ev.scored_by {
                 match scorer {
                     Side::Left => {
-                        let speed_bonus = 18.0 * (1.0 - tick as f32 / cfg.match_ticks as f32);
-                        fit += 125.0 + speed_bonus;
+                        let speed_bonus = 24.0 * (1.0 - tick as f32 / match_ticks as f32);
+                        fit += 165.0 + speed_bonus;
                     }
                     Side::Right => {
-                        fit -= 105.0;
-                        // Penalize own-goals so AI learns clean defensive clears
+                        fit -= 160.0;
                         if env.last_touch == Some(Side::Left) {
-                            fit -= 30.0;
+                            fit -= 35.0; // Own-goal penalty
                         }
                     }
                 }
             }
 
-            // Gentle spatial shaping (stronger early on, fades once scoring dominates)
-            if tick % 4 == 0 {
-                if env.puck.pos.x < 0.0 {
-                    let dx = env.puck.pos.x - env.left.pos.x;
-                    let dy = env.puck.pos.y - env.left.pos.y;
-                    let dist = (dx * dx + dy * dy).sqrt();
-                    fit += (0.55 - dist).max(0.0) * 0.22 * early_shaping;
+            // 4. Clean dense interception + attack alignment shaping (gives OpenAI-ES an immediate smooth gradient!)
+            if tick % 2 == 0 {
+                let px = env.puck.pos.x;
+                let py = env.puck.pos.y;
+                let mx = env.left.pos.x;
+                let my = env.left.pos.y;
+
+                if env.puck.vel.x < -0.35 && px > mx {
+                    // Shot incoming: reward aligning Y with the predicted intercept line!
+                    let t_hit = ((mx - px) / env.puck.vel.x).clamp(0.0, 0.8);
+                    let pred_y = reflect_y_local(py + env.puck.vel.y * t_hit);
+                    let err_y = (my - pred_y).abs();
+                    fit += (0.35 - err_y).clamp(-0.25, 0.35) * 0.48 * shaping_scale;
+                } else if px <= 0.06 {
+                    // Puck in own half: reward positioning behind puck and driving through it
+                    let target_x = (px - 0.04).clamp(-HALF_W + 0.09, -0.08);
+                    let d = ((mx - target_x).powi(2) + (my - py).powi(2)).sqrt();
+                    fit += (0.50 - d).clamp(-0.35, 0.50) * 0.34 * shaping_scale;
+                    if px < mx - 0.04 {
+                        // Puck got behind mallet — slight penalty encourages staying goal-side
+                        fit -= 0.14 * shaping_scale;
+                    }
                 } else {
-                    // Encourage holding sensible ready stance when puck is away
+                    // Puck in opponent half: reward poised mid-goal defensive stance
                     let ideal_x = -0.68;
-                    let ideal_y = env.puck.pos.y * 0.45;
-                    let d_home = ((env.left.pos.x - ideal_x).powi(2)
-                        + (env.left.pos.y - ideal_y).powi(2))
-                    .sqrt();
-                    fit += (0.45 - d_home).max(0.0) * 0.10 * early_shaping;
-                }
-                // Tiny penalty for hiding pinned deep in the back corners
-                if env.left.pos.y.abs() > 0.44 && env.left.pos.x < -0.82 {
-                    fit -= 0.15;
+                    let ideal_y = (py * 0.48).clamp(-GOAL_HALF_H * 0.95, GOAL_HALF_H * 0.95);
+                    let d = ((mx - ideal_x).powi(2) + (my - ideal_y).powi(2)).sqrt();
+                    fit += (0.40 - d).clamp(-0.25, 0.40) * 0.22 * shaping_scale;
                 }
             }
         }
 
-        // Win / draw bonus per bout
+        // Bout win/loss margin bonus
         if env.score_left > env.score_right {
             fit += 35.0;
         } else if env.score_left < env.score_right {
-            fit -= 25.0;
+            fit -= 35.0;
         }
 
         total_fit += fit;
@@ -633,7 +762,7 @@ fn evaluate_genome(
         total_saves += saves as f32;
     }
 
-    let inv = 1.0 / m_count as f32;
+    let inv = 1.0 / scenarios.len().max(1) as f32;
     EvalStats {
         fitness: total_fit * inv,
         goals_for: total_gf * inv,
@@ -643,51 +772,149 @@ fn evaluate_genome(
     }
 }
 
-/// Standardized deterministic 6-bout benchmark against Novice, Club, and Pro bots
-/// returning an absolute comparable Elo rating (900..1850) and win rate (0..1).
-pub fn run_benchmark_elo(net: &NeuralNet) -> (f32, f32) {
-    let opponents = [
-        (ScriptedBot::NOVICE, 1080.0_f32, 0usize),
-        (ScriptedBot::NOVICE, 1080.0_f32, 1usize),
-        (ScriptedBot::CLUB, 1340.0_f32, 2usize),
-        (ScriptedBot::CLUB, 1340.0_f32, 3usize),
-        (ScriptedBot::PRO, 1620.0_f32, 1usize),
-        (ScriptedBot::PRO, 1620.0_f32, 0usize),
+/// Centered rank utility transformation in [-0.5, +0.5] (Salimans et al., OpenAI-ES).
+fn compute_centered_ranks(values: &[f32]) -> Vec<f32> {
+    let n = values.len();
+    if n <= 1 {
+        return vec![0.0; n];
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| {
+        values[a]
+            .partial_cmp(&values[b])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut ranks = vec![0.0_f32; n];
+    let denom = (n - 1) as f32;
+    for (rank, &idx) in order.iter().enumerate() {
+        ranks[idx] = (rank as f32 / denom) - 0.5;
+    }
+    ranks
+}
+
+#[inline]
+fn sample_standard_normal(rng: &mut impl Rng) -> f32 {
+    let u1: f32 = rng.random_range(1e-6_f32..1.0_f32);
+    let u2: f32 = rng.random_range(0.0_f32..std::f32::consts::TAU);
+    (-2.0 * u1.ln()).sqrt() * u2.cos()
+}
+
+#[inline]
+fn reflect_y_local(mut y: f32) -> f32 {
+    let lim = HALF_H - PUCK_RADIUS;
+    for _ in 0..2 {
+        if y > lim {
+            y = 2.0 * lim - y;
+        } else if y < -lim {
+            y = -2.0 * lim - y;
+        }
+    }
+    y.clamp(-lim, lim)
+}
+
+/// Honest 8-bout deterministic benchmark across Novice, Club, and Pro opponents
+/// including aimed corner snipes (so passive/stationary bots lose decisively and score ~850 Elo).
+/// Returns `(elo, win_rate, avg_goals_for, avg_goals_against)`.
+pub fn run_benchmark_elo(net: &NeuralNet) -> (f32, f32, f32, f32) {
+    // (opponent, opp_elo, puck_pos, puck_vel)
+    let suite: [(ScriptedBot, f32, Vec2, Vec2); 8] = [
+        // 2x Novice: offensive attack + corner shot defense
+        (
+            ScriptedBot::NOVICE,
+            1060.0,
+            Vec2::new(-0.22, 0.16),
+            Vec2::new(-0.25, -0.15),
+        ),
+        (
+            ScriptedBot::NOVICE,
+            1060.0,
+            Vec2::new(0.28, -0.22),
+            Vec2::new(-1.85, 0.42), // aimed at top corner of Left goal
+        ),
+        // 3x Club: center duel, low corner snipe, bank rebound
+        (
+            ScriptedBot::CLUB,
+            1320.0,
+            Vec2::new(0.0, -0.14),
+            Vec2::new(-0.95, 0.45),
+        ),
+        (
+            ScriptedBot::CLUB,
+            1320.0,
+            Vec2::new(0.32, 0.24),
+            Vec2::new(-2.05, -0.46), // aimed at bottom corner of Left goal
+        ),
+        (
+            ScriptedBot::CLUB,
+            1320.0,
+            Vec2::new(-0.18, -0.20),
+            Vec2::new(-0.35, 0.35),
+        ),
+        // 3x Pro: fast corner snipe, bank shot, full rally
+        (
+            ScriptedBot::PRO,
+            1620.0,
+            Vec2::new(0.30, -0.26),
+            Vec2::new(-2.25, 0.56),
+        ),
+        (
+            ScriptedBot::PRO,
+            1620.0,
+            Vec2::new(0.18, 0.34),
+            Vec2::new(-1.35, -1.15),
+        ),
+        (
+            ScriptedBot::PRO,
+            1620.0,
+            Vec2::new(-0.15, 0.12),
+            Vec2::new(0.65, -0.40),
+        ),
     ];
 
     let mut points = 0.0_f32;
     let mut weighted_elo = 0.0_f32;
+    let mut gf_total = 0.0_f32;
+    let mut ga_total = 0.0_f32;
 
-    for (idx, &(bot, opp_elo, scen)) in opponents.iter().enumerate() {
-        let mut rng = SmallRng::seed_from_u64(0xA170_C0DE_0000 + idx as u64 * 7919);
+    for &(bot, opp_elo, p_pos, p_vel) in &suite {
         let mut env = AirHockeyEnv::new(false);
-        env.reset_training_scenario(scen, &mut rng);
+        env.reset_match();
+        env.puck.pos = p_pos;
+        env.puck.vel = p_vel;
 
-        for _ in 0..540 {
+        let mut left_touches = 0u32;
+        for _ in 0..420 {
             let obs_l = env.observe(Side::Left);
             let vel_l = AirHockeyEnv::action_to_world_vel(Side::Left, net.forward_fast(&obs_l));
             let vel_r = bot.decide_vel(&env, Side::Right);
-            env.step(vel_l, vel_r, FIXED_DT, true);
+            let ev = env.step(vel_l, vel_r, FIXED_DT, true);
+            if ev.left_hit_puck {
+                left_touches += 1;
+            }
         }
 
-        let diff = env.score_left as f32 - env.score_right as f32;
+        let gf = env.score_left as f32;
+        let ga = env.score_right as f32;
+        gf_total += gf;
+        ga_total += ga;
+
+        let diff = gf - ga;
         let score = if diff > 0.0 {
             1.0
         } else if diff == 0.0 {
-            0.5
+            // Passive 0-0 draws without touching the puck don't get free half-points
+            if left_touches >= 2 { 0.45 } else { 0.10 }
         } else {
             0.0
         };
         points += score;
-        // Performance rating contribution with smooth goal-difference precision
-        let perf = opp_elo + (score - 0.5) * 320.0 + (diff.clamp(-4.0, 4.0) * 28.0);
+        let perf = opp_elo + (score - 0.5) * 620.0 + (diff.clamp(-4.0, 4.0) * 35.0);
         weighted_elo += perf;
     }
 
-    let n = opponents.len() as f32;
-    let elo = (weighted_elo / n).clamp(850.0, 1950.0);
-    let win_rate = points / n;
-    (elo, win_rate)
+    let n = suite.len() as f32;
+    let elo = (weighted_elo / n).clamp(800.0, 2000.0);
+    (elo, points / n, gf_total / n, ga_total / n)
 }
 
 #[cfg(test)]
@@ -696,18 +923,44 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn trainer_evolves_fast_and_produces_metrics() {
-        let mut rng = SmallRng::seed_from_u64(7);
-        let brain = BrainFile::new("SPEED-TEST", &[16, 12], &mut rng);
-        let mut handle = TrainerHandle::start_from_brain(&brain, TrainerConfig::default());
-        std::thread::sleep(Duration::from_millis(1200));
+    fn adam_es_trainer_learns_real_air_hockey_fast() {
+        let mut rng = SmallRng::seed_from_u64(1337);
+        let brain = BrainFile::new("ES-BENCH", &[16, 12], &mut rng);
+        let (elo0, wr0, gf0, ga0) = run_benchmark_elo(&brain.net);
+        println!(
+            "BEFORE: ELO={elo0:.1} WR={:.0}% GF={gf0:.2} GA={ga0:.2}",
+            wr0 * 100.0
+        );
+
+        let mut handle =
+            TrainerHandle::start_from_brain(&brain, TrainerConfig::from_preset(TrainingSpeedPreset::Rapid));
+        for sec in 1..=4 {
+            std::thread::sleep(Duration::from_millis(1000));
+            let snap = handle.snapshot();
+            let (e, wr, gf, ga) = run_benchmark_elo(&snap.champion);
+            println!(
+                "T={sec}s  Gen={:3}  ({:.1} g/s, {:.0} m/s)  ELO={e:.1}  WR={:.0}%  GF={gf:.2}  GA={ga:.2}",
+                snap.generation,
+                snap.gens_per_sec,
+                snap.matches_per_sec,
+                wr * 100.0
+            );
+        }
         handle.stop();
         let snap = handle.snapshot();
+        let (elo1, wr1, gf1, ga1) = run_benchmark_elo(&snap.champion);
         println!(
-            "Trained {} gens in 1.2s ({:.1} gen/s, {:.0} matches/s), ELO={:.1}, best_fit={:.1}",
-            snap.generation, snap.gens_per_sec, snap.matches_per_sec, snap.elo, snap.best_fitness
+            "AFTER:  ELO={elo1:.1} WR={:.0}% GF={gf1:.2} GA={ga1:.2}",
+            wr1 * 100.0
         );
-        assert!(snap.generation >= 5, "Expected fast multi-core training");
-        assert!(!snap.history.is_empty());
+        assert!(snap.generation >= 40, "Expected rapid multi-core training");
+        assert!(
+            elo1 > elo0 + 180.0,
+            "Expected dramatic real Elo improvement: before={elo0:.1}, after={elo1:.1}"
+        );
+        assert!(
+            gf1 > ga1 || gf1 >= 0.8,
+            "Expected AI to actively score goals: gf={gf1:.2}, ga={ga1:.2}"
+        );
     }
 }

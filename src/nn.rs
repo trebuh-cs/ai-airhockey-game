@@ -143,6 +143,54 @@ impl NeuralNet {
         self.total_weights() + self.total_biases()
     }
 
+    /// Flatten all weights and biases into a single contiguous parameter vector (for OpenAI-ES / Adam).
+    pub fn to_flat_params(&self) -> Vec<f32> {
+        let mut out = Vec::with_capacity(self.total_params());
+        for layer in &self.layers {
+            out.extend_from_slice(&layer.weights);
+            out.extend_from_slice(&layer.biases);
+        }
+        out
+    }
+
+    /// Load weights and biases back from a contiguous parameter vector.
+    pub fn load_flat_params(&mut self, params: &[f32]) {
+        let mut idx = 0usize;
+        for layer in &mut self.layers {
+            let wn = layer.weights.len();
+            layer.weights.copy_from_slice(&params[idx..idx + wn]);
+            idx += wn;
+            let bn = layer.biases.len();
+            layer.biases.copy_from_slice(&params[idx..idx + bn]);
+            idx += bn;
+        }
+    }
+
+    /// Fast clone with additive Gaussian perturbation `theta + scale * noise` for antithetic ES.
+    pub fn clone_perturbed(&self, noise: &[f32], scale: f32) -> Self {
+        let mut layers = Vec::with_capacity(self.layers.len());
+        let mut idx = 0usize;
+        for layer in &self.layers {
+            let mut weights = Vec::with_capacity(layer.weights.len());
+            for &w in &layer.weights {
+                weights.push((w + scale * noise[idx]).clamp(-5.0, 5.0));
+                idx += 1;
+            }
+            let mut biases = Vec::with_capacity(layer.biases.len());
+            for &b in &layer.biases {
+                biases.push((b + scale * noise[idx]).clamp(-4.0, 4.0));
+                idx += 1;
+            }
+            layers.push(DenseLayer {
+                in_dim: layer.in_dim,
+                out_dim: layer.out_dim,
+                weights,
+                biases,
+            });
+        }
+        Self { layers }
+    }
+
     /// Zero-allocation fast forward pass for ultra-high-throughput training & gameplay.
     /// Supports layers up to 64 neurons wide without heap allocation.
     #[inline]
@@ -210,90 +258,6 @@ impl NeuralNet {
         }
     }
 
-    /// Blend / Uniform-BLX crossover between two compatible parent networks.
-    pub fn crossover(a: &Self, b: &Self, rng: &mut impl Rng) -> Self {
-        let mut layers = Vec::with_capacity(a.layers.len());
-        for (la, lb) in a.layers.iter().zip(&b.layers) {
-            let mut weights = Vec::with_capacity(la.weights.len());
-            for (&wa, &wb) in la.weights.iter().zip(&lb.weights) {
-                let r: f32 = rng.random();
-                if r < 0.42 {
-                    weights.push(wa);
-                } else if r < 0.84 {
-                    weights.push(wb);
-                } else {
-                    let alpha = rng.random_range(-0.15_f32..1.15_f32);
-                    weights.push((wa + alpha * (wb - wa)).clamp(-5.0, 5.0));
-                }
-            }
-            let mut biases = Vec::with_capacity(la.biases.len());
-            for (&ba, &bb) in la.biases.iter().zip(&lb.biases) {
-                let alpha = rng.random_range(0.0_f32..1.0_f32);
-                biases.push((ba + alpha * (bb - ba)).clamp(-4.0, 4.0));
-            }
-            layers.push(DenseLayer {
-                in_dim: la.in_dim,
-                out_dim: la.out_dim,
-                weights,
-                biases,
-            });
-        }
-        Self { layers }
-    }
-
-    /// Multi-scale Gaussian mutation: fine-grained continuous adjustments + sparse exploratory jumps.
-    pub fn mutate(&mut self, sigma: f32, rate: f32, rng: &mut impl Rng) {
-        for layer in &mut self.layers {
-            for w in &mut layer.weights {
-                let r: f32 = rng.random();
-                if r < rate {
-                    let n = sample_standard_normal(rng);
-                    let scale = if rng.random_bool(0.08) {
-                        sigma * 2.8
-                    } else {
-                        sigma
-                    };
-                    *w = (*w + n * scale).clamp(-5.0, 5.0);
-                }
-            }
-            for b in &mut layer.biases {
-                if rng.random::<f32>() < rate {
-                    let n = sample_standard_normal(rng);
-                    *b = (*b + n * sigma * 0.8).clamp(-4.0, 4.0);
-                }
-            }
-        }
-    }
-
-    /// Euclidean L2 parameter distance between two same-architecture brains.
-    pub fn param_distance(&self, other: &Self) -> f32 {
-        if self.layers.len() != other.layers.len() {
-            return 0.0;
-        }
-        let mut sum_sq = 0.0_f32;
-        let mut n = 0usize;
-        for (la, lb) in self.layers.iter().zip(&other.layers) {
-            if la.weights.len() != lb.weights.len() {
-                return 0.0;
-            }
-            for (&a, &b) in la.weights.iter().zip(&lb.weights) {
-                let d = a - b;
-                sum_sq += d * d;
-                n += 1;
-            }
-            for (&a, &b) in la.biases.iter().zip(&lb.biases) {
-                let d = a - b;
-                sum_sq += d * d;
-                n += 1;
-            }
-        }
-        if n > 0 {
-            (sum_sq / n as f32).sqrt()
-        } else {
-            0.0
-        }
-    }
-
     pub fn layer_stats(&self, layer_idx: usize) -> LayerStats {
         let Some(layer) = self.layers.get(layer_idx) else {
             return LayerStats::default();
@@ -351,14 +315,6 @@ impl NeuralNet {
         }
         counts
     }
-}
-
-#[inline]
-fn sample_standard_normal(rng: &mut impl Rng) -> f32 {
-    // Box-Muller transform
-    let u1: f32 = rng.random_range(1e-6_f32..1.0_f32);
-    let u2: f32 = rng.random_range(0.0_f32..std::f32::consts::TAU);
-    (-2.0 * u1.ln()).sqrt() * u2.cos()
 }
 
 /// Rich telemetry recorded for each training generation.

@@ -72,6 +72,7 @@ pub struct AirHockeyApp {
     play_paused: bool,
     ai_match_speed: usize, // 1, 2, or 4
     last_pointer_world: SimVec2,
+    last_rink_xf: Option<(Pos2, f32, Rect)>,
     visual_opts: VisualOptions,
     show_visuals_popover: bool,
     show_matchup_popover: bool,
@@ -123,6 +124,7 @@ impl AirHockeyApp {
             play_paused: false,
             ai_match_speed: 1,
             last_pointer_world: SimVec2::new(-0.62, 0.0),
+            last_rink_xf: None,
             visual_opts: VisualOptions::default(),
             show_visuals_popover: false,
             show_matchup_popover: false,
@@ -350,17 +352,14 @@ impl AirHockeyApp {
         let rival_idx = self.rival_brain_idx.min(self.brains.len() - 1);
         let rival_net = &self.brains[rival_idx].net;
 
-        let (vel_l, vel_r, observed_for_inspector) = match self.play_mode {
+        match self.play_mode {
             PlayMode::HumanVsAi => {
-                let vel_l = self.play_env.human_target_vel(
-                    Side::Left,
-                    self.last_pointer_world,
-                    FIXED_DT,
-                );
                 let obs_r = self.play_env.observe(Side::Right);
                 let out_r = active_net.forward_fast(&obs_r);
                 let vel_r = AirHockeyEnv::action_to_world_vel(Side::Right, out_r);
-                (vel_l, vel_r, obs_r)
+                self.last_live_inputs = obs_r;
+                self.play_env
+                    .step_human_left(self.last_pointer_world, vel_r, FIXED_DT);
             }
             PlayMode::AiVsAi => {
                 let obs_l = self.play_env.observe(Side::Left);
@@ -369,12 +368,10 @@ impl AirHockeyApp {
                 let obs_r = self.play_env.observe(Side::Right);
                 let vel_r =
                     AirHockeyEnv::action_to_world_vel(Side::Right, rival_net.forward_fast(&obs_r));
-                (vel_l, vel_r, obs_l)
+                self.last_live_inputs = obs_l;
+                self.play_env.step(vel_l, vel_r, FIXED_DT, false);
             }
-        };
-
-        self.last_live_inputs = observed_for_inspector;
-        self.play_env.step(vel_l, vel_r, FIXED_DT, false);
+        }
     }
 
     fn show_header(&mut self, ctx: &egui::Context) {
@@ -686,6 +683,7 @@ impl AirHockeyApp {
             None,
         );
 
+        self.last_rink_xf = Some((rink_out.center, rink_out.scale, rink_out.interact_rect));
         if let Some(world_pt) = rink_out.pointer_world {
             self.last_pointer_world = world_pt;
         }
@@ -1165,6 +1163,22 @@ impl eframe::App for AirHockeyApp {
                 self.play_env.reset_match();
                 if self.play_mode == PlayMode::AiVsAi {
                     self.play_env.puck.vel = SimVec2::new(0.85, 0.30);
+                }
+            }
+        }
+
+        // Sample latest cursor position BEFORE stepping physics for zero-frame-latency paddle control
+        if self.tab == AppTab::Play
+            && self.play_mode == PlayMode::HumanVsAi
+            && !self.show_brain_manager
+            && !self.show_visuals_popover
+        {
+            if let Some((center, scale, rect)) = self.last_rink_xf {
+                if let Some(pos) = ctx.pointer_latest_pos() {
+                    if rect.contains(pos) {
+                        self.last_pointer_world =
+                            SimVec2::new((pos.x - center.x) / scale, (pos.y - center.y) / scale);
+                    }
                 }
             }
         }

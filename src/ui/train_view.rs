@@ -3,7 +3,7 @@ use egui::{Align2, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use crate::nn::{BrainFile, NeuralNet};
 use crate::physics::{AirHockeyEnv, ScriptedBot, Side, FIXED_DT};
 use crate::theme;
-use crate::trainer::TrainerConfig;
+use crate::trainer::{TrainerConfig, TrainingSpeedPreset};
 use crate::ui::analytics_view::{draw_line_chart, draw_sparkline, format_compact_num, SeriesSpec};
 use crate::ui::rink_view::{draw_rink, VisualOptions};
 
@@ -223,6 +223,37 @@ pub fn show_train_view(
 
                         ui.add_space(10.0);
 
+                        // Clean Speed Preset selector (RAPID / BALANCED / PRECISION)
+                        ui.label(
+                            egui::RichText::new("TRAINING SPEED")
+                                .monospace()
+                                .size(9.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let btn_w = (inner_w - 12.0) / 3.0;
+                            for preset in [
+                                TrainingSpeedPreset::Rapid,
+                                TrainingSpeedPreset::Balanced,
+                                TrainingSpeedPreset::Precision,
+                            ] {
+                                if theme::flat_button(
+                                    ui,
+                                    preset.label(),
+                                    config.speed_preset == preset,
+                                    Vec2::new(btn_w, 26.0),
+                                )
+                                .clicked()
+                                {
+                                    *config = TrainerConfig::from_preset(preset);
+                                    actions.config_changed = true;
+                                }
+                            }
+                        });
+
+                        ui.add_space(10.0);
+
                         // 2x2 KPI Grid
                         let half_w = (inner_w - 8.0) * 0.5;
                         ui.horizontal(|ui| {
@@ -312,36 +343,36 @@ pub fn show_train_view(
                         if state.show_hyperparams {
                             ui.add_space(8.0);
                             ui.label(
-                                egui::RichText::new("Population Size")
+                                egui::RichText::new("ES Rollouts (Antithetic Pairs × 2)")
                                     .size(11.0)
                                     .color(theme::TEXT_SECONDARY),
                             );
                             if ui
-                                .add(egui::Slider::new(&mut config.population_size, 32..=224).step_by(16.0))
+                                .add(egui::Slider::new(&mut config.population_size, 32..=256).step_by(16.0))
                                 .changed()
                             {
                                 actions.config_changed = true;
                             }
 
                             ui.label(
-                                egui::RichText::new(format!("Base Sigma (live {:.3})", current_sigma))
+                                egui::RichText::new("Adam Learning Rate")
                                     .size(11.0)
                                     .color(theme::TEXT_SECONDARY),
                             );
                             if ui
-                                .add(egui::Slider::new(&mut config.base_sigma, 0.03..=0.45).fixed_decimals(2))
+                                .add(egui::Slider::new(&mut config.learning_rate, 0.01..=0.16).fixed_decimals(3))
                                 .changed()
                             {
                                 actions.config_changed = true;
                             }
 
                             ui.label(
-                                egui::RichText::new("Mutation Rate")
+                                egui::RichText::new(format!("Exploration Sigma (live {:.3})", current_sigma))
                                     .size(11.0)
                                     .color(theme::TEXT_SECONDARY),
                             );
                             if ui
-                                .add(egui::Slider::new(&mut config.mutation_rate, 0.05..=0.80).fixed_decimals(2))
+                                .add(egui::Slider::new(&mut config.base_sigma, 0.03..=0.28).fixed_decimals(3))
                                 .changed()
                             {
                                 actions.config_changed = true;
@@ -365,7 +396,7 @@ pub fn show_train_view(
                                     .color(theme::TEXT_SECONDARY),
                             );
                             if ui
-                                .add(egui::Slider::new(&mut config.match_ticks, 240..=900).step_by(60.0))
+                                .add(egui::Slider::new(&mut config.match_ticks, 160..=600).step_by(20.0))
                                 .changed()
                             {
                                 actions.config_changed = true;

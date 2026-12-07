@@ -1,5 +1,3 @@
-use rand::Rng;
-
 /// Table dimensions in simulation units.
 /// Horizontal table: X in [-HALF_W, HALF_W], Y in [-HALF_H, HALF_H].
 /// Left player defends X = -HALF_W; Right player defends X = +HALF_W.
@@ -13,6 +11,7 @@ pub const MALLET_RADIUS: f32 = 0.072;
 pub const PUCK_RADIUS: f32 = 0.044;
 
 pub const MAX_MALLET_SPEED: f32 = 2.35;
+pub const MAX_HUMAN_TRACK_SPEED: f32 = 18.0; // ~7.6x faster cursor tracking, zero sluggishness
 pub const MALLET_ACCEL: f32 = 26.0;
 pub const MAX_PUCK_SPEED: f32 = 3.65;
 pub const PUCK_DAMPING_PER_SEC: f32 = 0.992; // smooth air-cushion glide
@@ -256,48 +255,6 @@ impl AirHockeyEnv {
         self.puck_trail.clear();
     }
 
-    /// Configure one of several diverse deterministic serve scenarios for training robustness.
-    pub fn reset_training_scenario(&mut self, scenario_idx: usize, rng: &mut impl Rng) {
-        self.reset_match();
-        match scenario_idx % 4 {
-            0 => {
-                // Center drop with slight random nudge toward left or right
-                let vx = if rng.random_bool(0.5) { 0.45 } else { -0.45 };
-                let vy = rng.random_range(-0.55..0.55);
-                self.puck.pos = Vec2::new(0.0, rng.random_range(-0.18..0.18));
-                self.puck.vel = Vec2::new(vx, vy);
-            }
-            1 => {
-                // Fast incoming shot toward Left goal (tests Left defense & counter-attack)
-                self.puck.pos = Vec2::new(0.25, rng.random_range(-0.28..0.28));
-                self.puck.vel = Vec2::new(
-                    rng.random_range(-1.95..-1.15),
-                    rng.random_range(-0.65..0.65),
-                );
-            }
-            2 => {
-                // Attacking opportunity on Left's half (tests clean aiming & striking)
-                self.puck.pos = Vec2::new(
-                    rng.random_range(-0.35..-0.10),
-                    rng.random_range(-0.26..0.26),
-                );
-                self.puck.vel = Vec2::new(
-                    rng.random_range(-0.45..0.15),
-                    rng.random_range(-0.45..0.45),
-                );
-            }
-            _ => {
-                // Bank-angle serve from top or bottom cushion
-                let top = if rng.random_bool(0.5) { 1.0 } else { -1.0 };
-                self.puck.pos = Vec2::new(rng.random_range(-0.15..0.25), top * 0.36);
-                self.puck.vel = Vec2::new(
-                    rng.random_range(-1.35..-0.55),
-                    -top * rng.random_range(0.75..1.25),
-                );
-            }
-        }
-    }
-
     /// Extract the 14 canonical neural inputs from the perspective of `side`.
     /// Right-side inputs are horizontally mirrored so any brain plays symmetrically on either side.
     #[inline]
@@ -357,26 +314,33 @@ impl AirHockeyEnv {
         .clamp_len(MAX_MALLET_SPEED)
     }
 
-    /// Compute velocity command for human mouse control (smooth, ultra-responsive 1:1 tracking).
-    pub fn human_target_vel(&self, side: Side, desired_pos: Vec2, dt: f32) -> Vec2 {
-        let clamped = clamp_mallet_pos(side, desired_pos);
-        let current = match side {
-            Side::Left => self.left.pos,
-            Side::Right => self.right.pos,
-        };
-        let inv_dt = 1.0 / dt.max(0.004);
-        let raw_v = Vec2::new(
-            (clamped.x - current.x) * inv_dt * 0.72,
-            (clamped.y - current.y) * inv_dt * 0.72,
-        );
-        raw_v.clamp_len(MAX_MALLET_SPEED * 1.18)
+    /// Step simulation where Left is controlled directly by a snappy human cursor position
+    /// (near-instant tracking across substeps, while capping collision impact velocity strictly
+    /// to `MAX_MALLET_SPEED` so shot power matches the AI).
+    pub fn step_human_left(
+        &mut self,
+        left_target_pos: Vec2,
+        right_vel_cmd: Vec2,
+        dt: f32,
+    ) -> StepEvents {
+        self.step_internal(Some(left_target_pos), Vec2::ZERO, right_vel_cmd, dt, false)
     }
 
     /// Step the simulation forward by `dt` seconds with sub-stepped collisions.
     /// `left_vel_cmd` and `right_vel_cmd` are desired velocities.
-    /// If `direct_left_pos` is Some(pos), the left mallet tracks mouse with extra responsiveness.
     pub fn step(
         &mut self,
+        left_vel_cmd: Vec2,
+        right_vel_cmd: Vec2,
+        dt: f32,
+        instant_reset_on_goal: bool,
+    ) -> StepEvents {
+        self.step_internal(None, left_vel_cmd, right_vel_cmd, dt, instant_reset_on_goal)
+    }
+
+    fn step_internal(
+        &mut self,
+        human_left_pos: Option<Vec2>,
         left_vel_cmd: Vec2,
         right_vel_cmd: Vec2,
         dt: f32,
@@ -394,6 +358,10 @@ impl AirHockeyEnv {
         // Goal celebration pause (in interactive play mode)
         if self.goal_pause_timer > 0.0 {
             self.goal_pause_timer = (self.goal_pause_timer - dt).max(0.0);
+            // Still let human smoothly reposition paddle during goal pause
+            if let Some(target_pos) = human_left_pos {
+                update_human_mallet(&mut self.left, Side::Left, target_pos, dt);
+            }
             // Gently damp puck inside goal pocket
             self.puck.vel.x *= 0.90;
             self.puck.vel.y *= 0.90;
@@ -407,12 +375,45 @@ impl AirHockeyEnv {
             return events;
         }
 
-        let sub_dt = dt / PHYSICS_SUBSTEPS as f32;
+        // Use extra substeps when human paddle moves rapidly so fast flicks never tunnel through puck
+        let substeps = if human_left_pos.is_some() {
+            PHYSICS_SUBSTEPS * 2
+        } else {
+            PHYSICS_SUBSTEPS
+        };
+        let sub_dt = dt / substeps as f32;
         let damp = PUCK_DAMPING_PER_SEC.powf(sub_dt * 60.0);
 
-        for _ in 0..PHYSICS_SUBSTEPS {
-            // 1. Accelerate mallets toward commanded velocity
-            update_mallet(&mut self.left, Side::Left, left_vel_cmd, sub_dt);
+        // Pre-clamp human destination once and interpolate linearly across substeps for zero lag
+        let human_start = self.left.pos;
+        let human_end = human_left_pos.map(|p| {
+            let clamped = clamp_mallet_pos(Side::Left, p);
+            let delta = Vec2::new(clamped.x - human_start.x, clamped.y - human_start.y);
+            let max_step = MAX_HUMAN_TRACK_SPEED * dt;
+            let clamped_delta = delta.clamp_len(max_step);
+            clamp_mallet_pos(
+                Side::Left,
+                Vec2::new(human_start.x + clamped_delta.x, human_start.y + clamped_delta.y),
+            )
+        });
+
+        for s in 0..substeps {
+            // 1. Update mallets
+            if let Some(end_pos) = human_end {
+                let t = (s + 1) as f32 / substeps as f32;
+                let prev = self.left.pos;
+                let next = Vec2::new(
+                    human_start.x + (end_pos.x - human_start.x) * t,
+                    human_start.y + (end_pos.y - human_start.y) * t,
+                );
+                let raw_v = Vec2::new((next.x - prev.x) / sub_dt, (next.y - prev.y) / sub_dt);
+                self.left.pos = next;
+                // Strictly cap collision velocity to MAX_MALLET_SPEED so human impact == AI max impact
+                self.left.vel = raw_v.clamp_len(MAX_MALLET_SPEED);
+                self.left_target_vel = self.left.vel;
+            } else {
+                update_mallet(&mut self.left, Side::Left, left_vel_cmd, sub_dt);
+            }
             update_mallet(&mut self.right, Side::Right, right_vel_cmd, sub_dt);
 
             // 2. Integrate puck
@@ -722,6 +723,20 @@ pub fn clamp_mallet_pos(side: Side, mut pos: Vec2) -> Vec2 {
 }
 
 #[inline]
+fn update_human_mallet(mallet: &mut Body, side: Side, target_pos: Vec2, dt: f32) {
+    let clamped = clamp_mallet_pos(side, target_pos);
+    let delta = Vec2::new(clamped.x - mallet.pos.x, clamped.y - mallet.pos.y);
+    let step = delta.clamp_len(MAX_HUMAN_TRACK_SPEED * dt);
+    let next = clamp_mallet_pos(side, Vec2::new(mallet.pos.x + step.x, mallet.pos.y + step.y));
+    let raw_v = Vec2::new(
+        (next.x - mallet.pos.x) / dt.max(1e-4),
+        (next.y - mallet.pos.y) / dt.max(1e-4),
+    );
+    mallet.pos = next;
+    mallet.vel = raw_v.clamp_len(MAX_MALLET_SPEED);
+}
+
+#[inline]
 fn update_mallet(mallet: &mut Body, side: Side, target_vel: Vec2, dt: f32) {
     let dvx = target_vel.x - mallet.vel.x;
     let dvy = target_vel.y - mallet.vel.y;
@@ -767,9 +782,10 @@ fn resolve_mallet_puck(mallet: &Body, puck: &mut Body) -> Option<(Vec2, f32)> {
         puck.pos.x += nx * (overlap + 0.0005);
         puck.pos.y += ny * (overlap + 0.0005);
 
-        // Relative velocity along contact normal (mallet has high effective mass)
-        let rvx = puck.vel.x - mallet.vel.x;
-        let rvy = puck.vel.y - mallet.vel.y;
+        // Relative velocity along contact normal (impact velocity capped strictly to MAX_MALLET_SPEED)
+        let eff_vel = mallet.vel.clamp_len(MAX_MALLET_SPEED);
+        let rvx = puck.vel.x - eff_vel.x;
+        let rvy = puck.vel.y - eff_vel.y;
         let vn = rvx * nx + rvy * ny;
 
         if vn < 0.0 {
@@ -780,7 +796,7 @@ fn resolve_mallet_puck(mallet: &Body, puck: &mut Body) -> Option<(Vec2, f32)> {
             // Subtle tangential transfer for crisp angled flicks
             let tx = -ny;
             let ty = nx;
-            let vt_mallet = mallet.vel.x * tx + mallet.vel.y * ty;
+            let vt_mallet = eff_vel.x * tx + eff_vel.y * ty;
             puck.vel.x += tx * vt_mallet * 0.14;
             puck.vel.y += ty * vt_mallet * 0.14;
 
@@ -1016,4 +1032,34 @@ fn reflect_y(mut y: f32) -> f32 {
         }
     }
     y.clamp(-lim, lim)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn human_paddle_tracks_fast_while_impact_velocity_is_capped() {
+        let mut env = AirHockeyEnv::new(false);
+        env.left.pos = Vec2::new(-0.80, -0.35);
+        env.puck.pos = Vec2::new(-0.55, 0.0);
+        env.puck.vel = Vec2::ZERO;
+
+        // Big 1-frame mouse whip from (-0.80, -0.35) to (-0.30, 0.25)
+        env.step_human_left(Vec2::new(-0.30, 0.25), Vec2::ZERO, FIXED_DT);
+
+        // Position moved much further than MAX_MALLET_SPEED * FIXED_DT (~0.039)
+        let moved = ((env.left.pos.x + 0.80).powi(2) + (env.left.pos.y + 0.35).powi(2)).sqrt();
+        assert!(
+            moved > MAX_MALLET_SPEED * FIXED_DT * 3.0,
+            "Expected snappy human tracking, moved={moved}"
+        );
+
+        // Collision velocity is strictly capped to MAX_MALLET_SPEED
+        assert!(
+            env.left.vel.len() <= MAX_MALLET_SPEED + 1e-3,
+            "Expected impact velocity capped at MAX_MALLET_SPEED, got {}",
+            env.left.vel.len()
+        );
+    }
 }

@@ -73,6 +73,9 @@ impl RinkTransform {
 
 pub struct RinkRenderOutput {
     pub pointer_world: Option<Vec2>,
+    pub center: Pos2,
+    pub scale: f32,
+    pub interact_rect: Rect,
 }
 
 /// Render a full interactive Air Hockey rink with optional visual telemetry overlays.
@@ -461,7 +464,12 @@ pub fn draw_rink(
         None
     };
 
-    RinkRenderOutput { pointer_world }
+    RinkRenderOutput {
+        pointer_world,
+        center: xf.center,
+        scale: xf.scale,
+        interact_rect: response.rect,
+    }
 }
 
 fn draw_mallet(painter: &Painter, center: Pos2, r: f32, accent: Color32, compact: bool) {
