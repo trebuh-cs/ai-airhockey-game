@@ -1,0 +1,5 @@
+/target/
+/brains/
+*.pdb
+.DS_Store
+Thumbs.db

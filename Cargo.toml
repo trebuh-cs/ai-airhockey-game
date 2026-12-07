@@ -1,0 +1,21 @@
+[package]
+name = "ai-airhockey-game"
+version = "1.0.0"
+edition = "2021"
+description = "High-speed standalone 2D Air Hockey with trainable neural-network AI, live telemetry, and full weight inspector."
+
+[dependencies]
+eframe = { version = "0.31", default-features = true }
+egui = "0.31"
+rayon = "1.10"
+rand = "0.9"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
