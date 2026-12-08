@@ -2,8 +2,8 @@ use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Sense, St
 
 use crate::nn::{ForwardTrace, NeuralNet};
 use crate::physics::{
-    AirHockeyEnv, Side, Vec2, CORNER_RADIUS, GOAL_DEPTH, GOAL_HALF_H, HALF_H, HALF_W,
-    HEATMAP_COLS, HEATMAP_ROWS, MALLET_RADIUS, MAX_PUCK_SPEED, PUCK_RADIUS,
+    AirHockeyEnv, Side, Vec2, BASE_MAX_PUCK_SPEED, CORNER_RADIUS, GOAL_DEPTH, GOAL_HALF_H, HALF_H,
+    HALF_W, HEATMAP_COLS, HEATMAP_ROWS, MALLET_RADIUS, PUCK_RADIUS, STRIKE_WINDOW,
 };
 use crate::theme;
 
@@ -352,27 +352,42 @@ pub fn draw_rink(
         );
     }
 
-    // 12. Mallets (Precision matte-machined discs, NO GLOW)
-    draw_mallet(
-        &painter,
-        xf.to_screen(env.left.pos),
-        MALLET_RADIUS * xf.scale,
-        theme::NEON_GREEN,
-        compact_mode,
-    );
-    draw_mallet(
-        &painter,
-        xf.to_screen(env.right.pos),
-        MALLET_RADIUS * xf.scale,
-        theme::RIVAL_WHITE,
-        compact_mode,
-    );
+    // 12. Mallets (Precision matte-machined discs + crisp timing-window ring, NO GLOW)
+    let left_pos = xf.to_screen(env.left.pos);
+    let right_pos = xf.to_screen(env.right.pos);
+    let mallet_r = MALLET_RADIUS * xf.scale;
 
-    // 13. Puck (High-contrast machined flat disc with speed-keyed rim)
-    let puck_center = xf.to_screen(env.puck.pos);
+    if !compact_mode && env.left_strike_window > 0.0 {
+        let frac = (env.left_strike_window / STRIKE_WINDOW).clamp(0.0, 1.0);
+        painter.circle_stroke(
+            left_pos,
+            mallet_r * (1.05 + 0.55 * frac),
+            Stroke::new(1.6, theme::NEON_GREEN),
+        );
+    }
+    if !compact_mode && env.right_strike_window > 0.0 {
+        let frac = (env.right_strike_window / STRIKE_WINDOW).clamp(0.0, 1.0);
+        painter.circle_stroke(
+            right_pos,
+            mallet_r * (1.05 + 0.55 * frac),
+            Stroke::new(1.6, theme::RIVAL_WHITE),
+        );
+    }
+
+    draw_mallet(&painter, left_pos, mallet_r, theme::NEON_GREEN, compact_mode);
+    draw_mallet(&painter, right_pos, mallet_r, theme::RIVAL_WHITE, compact_mode);
+
+    // 13. Puck (High-contrast machined flat disc; turns crisp solid Neon Green on Power-Strike / Clash!)
+    let mut puck_center = xf.to_screen(env.puck.pos);
+    if !compact_mode && env.hit_stop_frames > 0 {
+        // Tactile hit-stop micro-vibration during impact freeze frames
+        let j = if env.hit_stop_frames % 2 == 0 { 3.0 } else { -3.0 };
+        puck_center.x += j;
+        puck_center.y -= j * 0.6;
+    }
     let puck_r = PUCK_RADIUS * xf.scale;
-    let speed_norm = (env.puck.vel.len() / MAX_PUCK_SPEED).clamp(0.0, 1.0);
-    let puck_fill = if speed_norm > 0.65 {
+    let speed_norm = (env.puck.vel.len() / BASE_MAX_PUCK_SPEED).clamp(0.0, 2.5);
+    let puck_fill = if env.clash_stack > 0 || speed_norm > 0.85 {
         theme::NEON_GREEN
     } else {
         theme::RIVAL_WHITE
@@ -388,6 +403,49 @@ pub fn draw_rink(
             puck_center,
             puck_r * 0.56,
             Stroke::new(1.0, Color32::from_rgb(35, 40, 44)),
+        );
+        // Crisp geometric Clash ring around overdriven puck (zero glow)
+        if env.clash_stack > 0 {
+            painter.circle_stroke(
+                puck_center,
+                puck_r * (1.30 + 0.08 * env.clash_stack as f32),
+                Stroke::new(1.5, theme::NEON_GREEN),
+            );
+        }
+    }
+
+    // 13b. Crisp flat Clash / Power-Strike Callout Pill (zero glow)
+    if !compact_mode && env.clash_banner_timer > 0.0 && env.clash_banner_stack > 0 {
+        let label = if env.clash_banner_stack == 1 {
+            "POWER STRIKE".to_string()
+        } else {
+            format!("CLASH ×{}", env.clash_banner_stack)
+        };
+        let accent = if env.clash_banner_stack >= 2 || env.clash_banner_is_left {
+            theme::NEON_GREEN
+        } else {
+            theme::RIVAL_WHITE
+        };
+        let lift = (1.0 - (env.clash_banner_timer / 0.62)).clamp(0.0, 1.0) * 18.0;
+        let anchor = xf.to_screen(env.clash_banner_pos);
+        let pill_center = Pos2::new(
+            anchor.x.clamp(xf.table_rect.min.x + 70.0, xf.table_rect.max.x - 70.0),
+            (anchor.y - 36.0 - lift).clamp(xf.table_rect.min.y + 20.0, xf.table_rect.max.y - 20.0),
+        );
+        let pill = Rect::from_center_size(pill_center, EguiVec2::new(112.0, 22.0));
+        painter.rect_filled(pill, CornerRadius::same(2), theme::BG_VOID);
+        painter.rect_stroke(
+            pill,
+            CornerRadius::same(2),
+            Stroke::new(1.4, accent),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            pill.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::monospace(10.5),
+            accent,
         );
     }
 
@@ -632,7 +690,7 @@ fn draw_mini_brain_hud(painter: &Painter, rect: Rect, net: &NeuralNet, trace: &F
     }
 }
 
-/// Helper to read normalized speed readout for HUD.
+/// Helper to read normalized speed readout for HUD (can exceed 100% during stacked Clashes!).
 pub fn puck_speed_pct(env: &AirHockeyEnv) -> f32 {
-    (env.puck.vel.len() / MAX_PUCK_SPEED).clamp(0.0, 1.0)
+    (env.puck.vel.len() / BASE_MAX_PUCK_SPEED).clamp(0.0, 3.0)
 }

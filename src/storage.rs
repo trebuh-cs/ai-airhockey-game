@@ -83,8 +83,8 @@ pub fn load_all_brains() -> Vec<BrainFile> {
     // Seed two starter brains if directory is empty so user can immediately play, train, or pit AI vs AI
     if brains.is_empty() {
         let mut rng = SmallRng::from_os_rng();
-        let b1 = BrainFile::new("VORTEX-01", &[16, 12], &mut rng);
-        let b2 = BrainFile::new("SPECTRE-02", &[12, 8], &mut rng);
+        let b1 = BrainFile::new("VORTEX-DEEP", &[24, 16, 12], &mut rng);
+        let b2 = BrainFile::new("SPECTRE-02", &[16, 12], &mut rng);
         let _ = save_brain(&b1);
         let _ = save_brain(&b2);
         brains.push(b1);

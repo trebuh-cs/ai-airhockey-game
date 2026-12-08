@@ -9,8 +9,9 @@ use egui::{Align2, CornerRadius, FontId, Key, Margin, Pos2, Rect, Sense, Stroke,
 use rand::rngs::SmallRng;
 use rand::SeedableRng;
 
+use crate::audio::SoundEngine;
 use crate::nn::{BrainFile, INPUT_SIZE};
-use crate::physics::{AirHockeyEnv, Side, Vec2 as SimVec2, FIXED_DT};
+use crate::physics::{AirHockeyEnv, Side, StepEvents, Vec2 as SimVec2, FIXED_DT};
 use crate::storage;
 use crate::theme;
 use crate::trainer::{TrainerConfig, TrainerHandle};
@@ -36,8 +37,9 @@ pub enum PlayMode {
 enum ArchPreset {
     Compact,
     Standard,
-    Deep,
-    Wide,
+    Deep3L,
+    Ultra3L,
+    Apex3L,
 }
 
 impl ArchPreset {
@@ -45,17 +47,19 @@ impl ArchPreset {
         match self {
             ArchPreset::Compact => &[12, 8],
             ArchPreset::Standard => &[16, 12],
-            ArchPreset::Deep => &[20, 16],
-            ArchPreset::Wide => &[24, 12],
+            ArchPreset::Deep3L => &[24, 16, 12],
+            ArchPreset::Ultra3L => &[32, 24, 16],
+            ArchPreset::Apex3L => &[48, 32, 16],
         }
     }
 
     fn label(self) -> &'static str {
         match self {
             ArchPreset::Compact => "12×8 COMPACT",
-            ArchPreset::Standard => "16×12 STANDARD",
-            ArchPreset::Deep => "20×16 DEEP",
-            ArchPreset::Wide => "24×12 WIDE",
+            ArchPreset::Standard => "16×12 STD",
+            ArchPreset::Deep3L => "24×16×12 DEEP",
+            ArchPreset::Ultra3L => "32×24×16 ULTRA",
+            ArchPreset::Apex3L => "48×32×16 APEX",
         }
     }
 }
@@ -73,9 +77,11 @@ pub struct AirHockeyApp {
     ai_match_speed: usize, // 1, 2, or 4
     last_pointer_world: SimVec2,
     last_rink_xf: Option<(Pos2, f32, Rect)>,
+    pending_human_strike: bool,
     visual_opts: VisualOptions,
     show_visuals_popover: bool,
     show_matchup_popover: bool,
+    sound: SoundEngine,
 
     // Training state
     trainer: Option<TrainerHandle>,
@@ -125,9 +131,11 @@ impl AirHockeyApp {
             ai_match_speed: 1,
             last_pointer_world: SimVec2::new(-0.62, 0.0),
             last_rink_xf: None,
+            pending_human_strike: false,
             visual_opts: VisualOptions::default(),
             show_visuals_popover: false,
             show_matchup_popover: false,
+            sound: SoundEngine::new(),
             trainer: None,
             trainer_cfg: TrainerConfig::default(),
             last_synced_version: 0,
@@ -141,7 +149,7 @@ impl AirHockeyApp {
             last_live_inputs: [0.0; INPUT_SIZE],
             show_brain_manager: false,
             new_brain_name: String::new(),
-            new_brain_preset: ArchPreset::Standard,
+            new_brain_preset: ArchPreset::Deep3L,
             rename_buffer: initial_rename,
             save_flash_sec: 0.0,
             status_toast: None,
@@ -352,25 +360,50 @@ impl AirHockeyApp {
         let rival_idx = self.rival_brain_idx.min(self.brains.len() - 1);
         let rival_net = &self.brains[rival_idx].net;
 
-        match self.play_mode {
+        let ev = match self.play_mode {
             PlayMode::HumanVsAi => {
+                let click = self.pending_human_strike;
+                self.pending_human_strike = false;
                 let obs_r = self.play_env.observe(Side::Right);
                 let out_r = active_net.forward_fast(&obs_r);
-                let vel_r = AirHockeyEnv::action_to_world_vel(Side::Right, out_r);
+                let (vel_r, strike_r) = AirHockeyEnv::action_to_world_cmd(Side::Right, out_r);
                 self.last_live_inputs = obs_r;
                 self.play_env
-                    .step_human_left(self.last_pointer_world, vel_r, FIXED_DT);
+                    .step_human_left(self.last_pointer_world, click, vel_r, strike_r, FIXED_DT)
             }
             PlayMode::AiVsAi => {
                 let obs_l = self.play_env.observe(Side::Left);
-                let vel_l =
-                    AirHockeyEnv::action_to_world_vel(Side::Left, active_net.forward_fast(&obs_l));
+                let (vel_l, strike_l) =
+                    AirHockeyEnv::action_to_world_cmd(Side::Left, active_net.forward_fast(&obs_l));
                 let obs_r = self.play_env.observe(Side::Right);
-                let vel_r =
-                    AirHockeyEnv::action_to_world_vel(Side::Right, rival_net.forward_fast(&obs_r));
+                let (vel_r, strike_r) =
+                    AirHockeyEnv::action_to_world_cmd(Side::Right, rival_net.forward_fast(&obs_r));
                 self.last_live_inputs = obs_l;
-                self.play_env.step(vel_l, vel_r, FIXED_DT, false);
+                self.play_env
+                    .step(vel_l, strike_l, vel_r, strike_r, FIXED_DT, false)
             }
+        };
+
+        if self.tab == AppTab::Play {
+            self.trigger_play_audio(&ev);
+        }
+    }
+
+    fn trigger_play_audio(&self, ev: &StepEvents) {
+        if let Some(scorer) = ev.scored_by {
+            self.sound.play_goal(scorer == Side::Left);
+            return;
+        }
+        if ev.power_strike_by.is_some() {
+            self.sound.play_power_strike(ev.power_strike_stack);
+            return;
+        }
+        if ev.left_hit_puck || ev.right_hit_puck {
+            self.sound.play_paddle_hit(ev.hit_intensity);
+        } else if ev.wall_hit {
+            self.sound.play_wall_hit(ev.hit_intensity);
+        } else if ev.strike_armed_by == Some(Side::Left) && self.play_mode == PlayMode::HumanVsAi {
+            self.sound.play_strike_arm();
         }
     }
 
@@ -694,7 +727,7 @@ impl AirHockeyApp {
         ui.horizontal(|ui| {
             let hint = match self.play_mode {
                 PlayMode::HumanVsAi => {
-                    "Move cursor on left half to strike  ·  SPACE pause  ·  R reset"
+                    "LMB on contact = Power Strike (stacks on mid-air return!)  ·  SPACE pause  ·  R reset"
                 }
                 PlayMode::AiVsAi => {
                     "Autonomous AI vs AI arena  ·  Switch fighters via MATCHUP  ·  SPACE pause  ·  R reset"
@@ -711,15 +744,24 @@ impl AirHockeyApp {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let spd = (puck_speed_pct(&self.play_env) * 100.0).round() as u32;
+                let clash_txt = if self.play_env.clash_stack > 0 {
+                    format!("CLASH ×{}  ·  ", self.play_env.clash_stack)
+                } else {
+                    String::new()
+                };
                 ui.label(
                     egui::RichText::new(format!(
-                        "PUCK {:02}%  ·  RALLY {:.1}s",
+                        "{clash_txt}PUCK {:02}%  ·  RALLY {:.1}s",
                         spd,
                         self.play_env.rally_ticks as f32 / 60.0
                     ))
                     .monospace()
                     .size(10.5)
-                    .color(theme::TEXT_SECONDARY),
+                    .color(if self.play_env.clash_stack > 0 {
+                        theme::NEON_GREEN
+                    } else {
+                        theme::TEXT_SECONDARY
+                    }),
                 );
             });
         });
@@ -771,6 +813,18 @@ impl AirHockeyApp {
                             &mut self.visual_opts.show_mini_brain,
                         );
                         theme::toggle_row(ui, "Air-Jet Table Grid", &mut self.visual_opts.show_air_grid);
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        theme::toggle_row(ui, "Sound Effects", &mut self.sound.enabled);
+                        if self.sound.enabled {
+                            ui.add(
+                                egui::Slider::new(&mut self.sound.volume, 0.0..=1.0)
+                                    .fixed_decimals(2)
+                                    .text("Vol"),
+                            );
+                        }
                     });
                 });
         }
@@ -1070,14 +1124,15 @@ impl AirHockeyApp {
                     for preset in [
                         ArchPreset::Compact,
                         ArchPreset::Standard,
-                        ArchPreset::Deep,
-                        ArchPreset::Wide,
+                        ArchPreset::Deep3L,
+                        ArchPreset::Ultra3L,
+                        ArchPreset::Apex3L,
                     ] {
                         if theme::flat_button(
                             ui,
                             preset.label(),
                             self.new_brain_preset == preset,
-                            Vec2::new(146.0, 26.0),
+                            Vec2::new(118.0, 26.0),
                         )
                         .clicked()
                         {
@@ -1167,7 +1222,7 @@ impl eframe::App for AirHockeyApp {
             }
         }
 
-        // Sample latest cursor position BEFORE stepping physics for zero-frame-latency paddle control
+        // Sample latest cursor position & LMB Power-Strike click BEFORE stepping physics
         if self.tab == AppTab::Play
             && self.play_mode == PlayMode::HumanVsAi
             && !self.show_brain_manager
@@ -1178,6 +1233,9 @@ impl eframe::App for AirHockeyApp {
                     if rect.contains(pos) {
                         self.last_pointer_world =
                             SimVec2::new((pos.x - center.x) / scale, (pos.y - center.y) / scale);
+                        if ctx.input(|i| i.pointer.primary_pressed()) {
+                            self.pending_human_strike = true;
+                        }
                     }
                 }
             }

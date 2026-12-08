@@ -60,21 +60,22 @@ impl TrainViewState {
             let env = &mut self.preview_envs[idx];
             let net = &elites[idx % elites.len()];
             let obs_l = env.observe(Side::Left);
-            let vel_l = AirHockeyEnv::action_to_world_vel(Side::Left, net.forward_fast(&obs_l));
+            let (vel_l, strike_l) =
+                AirHockeyEnv::action_to_world_cmd(Side::Left, net.forward_fast(&obs_l));
 
-            let vel_r = if idx % 2 == 1 && !hof.is_empty() {
+            let (vel_r, strike_r) = if idx % 2 == 1 && !hof.is_empty() {
                 let opp = &hof[idx % hof.len()];
                 let obs_r = env.observe(Side::Right);
-                AirHockeyEnv::action_to_world_vel(Side::Right, opp.forward_fast(&obs_r))
+                AirHockeyEnv::action_to_world_cmd(Side::Right, opp.forward_fast(&obs_r))
             } else {
                 let bot = ScriptedBot {
                     skill: curriculum.clamp(0.32, 0.90),
                     aggression: 0.72,
                 };
-                bot.decide_vel(env, Side::Right)
+                bot.decide_cmd(env, Side::Right)
             };
 
-            let ev = env.step(vel_l, vel_r, FIXED_DT, idx != 0);
+            let ev = env.step(vel_l, strike_l, vel_r, strike_r, FIXED_DT, idx != 0);
             if ev.scored_by.is_some() && idx != 0 {
                 // Keep grid arenas constantly lively
                 env.puck.vel.x = if env.ticks % 2 == 0 { 0.85 } else { -0.85 };

@@ -2,8 +2,8 @@ use chrono::Utc;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 
-pub const INPUT_SIZE: usize = 14;
-pub const OUTPUT_SIZE: usize = 2;
+pub const INPUT_SIZE: usize = 16;
+pub const OUTPUT_SIZE: usize = 3;
 
 pub const INPUT_LABELS: [&str; INPUT_SIZE] = [
     "SELF X",
@@ -20,6 +20,8 @@ pub const INPUT_LABELS: [&str; INPUT_SIZE] = [
     "OPP X",
     "OPP Y",
     "IN HALF",
+    "CLASH",
+    "STRK RDY",
 ];
 
 pub const INPUT_DESCRIPTIONS: [&str; INPUT_SIZE] = [
@@ -37,9 +39,11 @@ pub const INPUT_DESCRIPTIONS: [&str; INPUT_SIZE] = [
     "Opponent mallet X position in opponent half",
     "Opponent mallet Y position",
     "+1 when puck is in own half, -1 otherwise",
+    "Current active Power-Strike Clash stack level",
+    "Power-Strike timing readiness (+1 ready, -1 cooling down)",
 ];
 
-pub const OUTPUT_LABELS: [&str; OUTPUT_SIZE] = ["VEL X", "VEL Y"];
+pub const OUTPUT_LABELS: [&str; OUTPUT_SIZE] = ["VEL X", "VEL Y", "STRIKE"];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DenseLayer {
@@ -192,14 +196,17 @@ impl NeuralNet {
     }
 
     /// Zero-allocation fast forward pass for ultra-high-throughput training & gameplay.
-    /// Supports layers up to 64 neurons wide without heap allocation.
+    /// Supports deep layers up to 128 neurons wide without heap allocation, and stays
+    /// backward-compatible with older 14-in / 2-out saved brains.
     #[inline]
     pub fn forward_fast(&self, input: &[f32; INPUT_SIZE]) -> [f32; OUTPUT_SIZE] {
-        let mut buf_a = [0.0_f32; 64];
-        let mut buf_b = [0.0_f32; 64];
+        let mut buf_a = [0.0_f32; 128];
+        let mut buf_b = [0.0_f32; 128];
 
-        let mut cur_len = INPUT_SIZE;
-        buf_a[..INPUT_SIZE].copy_from_slice(input);
+        let first_in = self.layers.first().map(|l| l.in_dim).unwrap_or(INPUT_SIZE);
+        let mut cur_len = first_in.min(128);
+        let copy_n = cur_len.min(INPUT_SIZE);
+        buf_a[..copy_n].copy_from_slice(&input[..copy_n]);
 
         let mut use_a_as_src = true;
         for layer in &self.layers {
@@ -224,7 +231,11 @@ impl NeuralNet {
         }
 
         let out = if use_a_as_src { &buf_a } else { &buf_b };
-        [out[0], out[1]]
+        [
+            out[0],
+            out[1],
+            if cur_len >= 3 { out[2] } else { -1.0 },
+        ]
     }
 
     /// Full instrumented forward pass returning every neuron's pre- and post-activation.
@@ -232,7 +243,11 @@ impl NeuralNet {
         let mut activations = Vec::with_capacity(self.layers.len() + 1);
         let mut pre_activations = Vec::with_capacity(self.layers.len());
 
-        activations.push(input.to_vec());
+        let first_in = self.layers.first().map(|l| l.in_dim).unwrap_or(INPUT_SIZE);
+        let mut in_vec = vec![0.0_f32; first_in];
+        let copy_n = first_in.min(INPUT_SIZE);
+        in_vec[..copy_n].copy_from_slice(&input[..copy_n]);
+        activations.push(in_vec);
 
         for layer in &self.layers {
             let prev = activations.last().unwrap();
@@ -416,15 +431,17 @@ mod tests {
     #[test]
     fn fast_and_trace_forward_match_exactly() {
         let mut rng = SmallRng::seed_from_u64(42);
-        let net = NeuralNet::new_random(&[INPUT_SIZE, 16, 12, OUTPUT_SIZE], &mut rng);
+        let net = NeuralNet::new_random(&[INPUT_SIZE, 32, 24, 16, OUTPUT_SIZE], &mut rng);
         let input = [
             -0.4, 0.25, 0.1, -0.3, 0.55, -0.18, 0.72, -0.44, 0.95, -0.43, 0.52, 0.6, 0.15, -1.0,
+            0.5, 1.0,
         ];
         let fast = net.forward_fast(&input);
         let trace = net.forward_trace(&input);
         let traced_out = trace.activations.last().unwrap();
         assert!((fast[0] - traced_out[0]).abs() < 1e-6);
         assert!((fast[1] - traced_out[1]).abs() < 1e-6);
+        assert!((fast[2] - traced_out[2]).abs() < 1e-6);
     }
 
     #[test]

@@ -39,7 +39,7 @@ impl Default for BrainInspectorState {
             selected_neuron: None,
             probe_inputs: [
                 -0.25, 0.0, 0.0, 0.0, -0.35, 0.15, -0.55, 0.12, -0.10, 0.15, -0.25, 0.35, -0.10,
-                1.0,
+                1.0, 0.0, 1.0,
             ],
             dist_layer_filter: None,
         }
@@ -322,9 +322,9 @@ fn show_topology_canvas(
                 positions.push(col);
             }
 
-            // Detect hovered neuron or click selection
-            let node_r = (graph.height() / (*sizes.iter().max().unwrap_or(&16) as f32 * 2.5))
-                .clamp(7.5, 14.0);
+            // Detect hovered neuron or click selection (scales smoothly even for deep 48-wide layers)
+            let node_r = (graph.height() / (*sizes.iter().max().unwrap_or(&16) as f32 * 2.35))
+                .clamp(4.2, 14.0);
             let mut hovered_neuron: Option<(usize, usize)> = None;
             if let Some(ptr) = resp.hover_pos() {
                 let hit_r = node_r + 6.0;
@@ -516,10 +516,11 @@ fn show_topology_canvas(
                         } else {
                             theme::TEXT_SECONDARY
                         };
+                        let name = INPUT_LABELS.get(ni).copied().unwrap_or("IN");
                         painter.text(
                             Pos2::new(pos.x - node_r - 8.0, pos.y),
                             Align2::RIGHT_CENTER,
-                            format!("{}  {:+.2}", INPUT_LABELS[ni], act),
+                            format!("{name}  {:+.2}", act),
                             FontId::monospace(10.0),
                             label_col,
                         );
@@ -532,10 +533,11 @@ fn show_topology_canvas(
                         } else {
                             theme::TEXT_PRIMARY
                         };
+                        let name = OUTPUT_LABELS.get(ni).copied().unwrap_or("OUT");
                         painter.text(
                             Pos2::new(pos.x + node_r + 10.0, pos.y),
                             Align2::LEFT_CENTER,
-                            format!("{}  {:+.2}", OUTPUT_LABELS[ni], act),
+                            format!("{name}  {:+.2}", act),
                             FontId::monospace(11.0),
                             label_col,
                         );
@@ -607,9 +609,11 @@ fn show_topology_canvas(
                 if let Some((li, ni)) = focus_neuron {
                     let act = trace.activations[li][ni];
                     let layer_name = if li == 0 {
-                        format!("INPUT [{}] · {}", ni, INPUT_LABELS[ni])
+                        let lbl = INPUT_LABELS.get(ni).copied().unwrap_or("IN");
+                        format!("INPUT [{}] · {}", ni, lbl)
                     } else if li == num_layers - 1 {
-                        format!("OUTPUT [{}] · {}", ni, OUTPUT_LABELS[ni])
+                        let lbl = OUTPUT_LABELS.get(ni).copied().unwrap_or("OUT");
+                        format!("OUTPUT [{}] · {}", ni, lbl)
                     } else {
                         format!("HIDDEN {li} · NEURON {ni}")
                     };
@@ -620,7 +624,7 @@ fn show_topology_canvas(
                             trace.pre_activations[li - 1][ni]
                         )
                     } else {
-                        INPUT_DESCRIPTIONS[ni].to_string()
+                        INPUT_DESCRIPTIONS.get(ni).copied().unwrap_or("").to_string()
                     };
 
                     ui.horizontal(|ui| {
@@ -658,7 +662,7 @@ fn show_topology_canvas(
                                         theme::NEGATIVE_RED
                                     };
                                     let prefix = if li == 1 {
-                                        INPUT_LABELS[i].to_string()
+                                        INPUT_LABELS.get(i).copied().unwrap_or("IN").to_string()
                                     } else {
                                         format!("N{i}")
                                     };
@@ -674,12 +678,12 @@ fn show_topology_canvas(
                     }
                 } else if let Some((li, i, o, w)) = hovered_edge {
                     let src = if li == 0 {
-                        INPUT_LABELS[i].to_string()
+                        INPUT_LABELS.get(i).copied().unwrap_or("IN").to_string()
                     } else {
                         format!("H{li}[{i}]")
                     };
                     let dst = if li == net.layers.len() - 1 {
-                        OUTPUT_LABELS[o].to_string()
+                        OUTPUT_LABELS.get(o).copied().unwrap_or("OUT").to_string()
                     } else {
                         format!("H{}[{o}]", li + 1)
                     };
@@ -789,13 +793,17 @@ fn show_weight_matrices(
                     for c in 0..layer.in_dim {
                         let x = rect.min.x + label_left + c as f32 * cell_w + cell_w * 0.5;
                         let lbl = if li == 0 {
-                            INPUT_LABELS[c].split_whitespace().next().unwrap_or("")
+                            INPUT_LABELS
+                                .get(c)
+                                .and_then(|s| s.split_whitespace().next())
+                                .unwrap_or("")
                         } else {
                             ""
                         };
                         let text = if li == 0 {
+                            let full = INPUT_LABELS.get(c).copied().unwrap_or("");
                             if cell_w >= 42.0 {
-                                INPUT_LABELS[c].to_string()
+                                full.to_string()
                             } else {
                                 lbl.chars().take(4).collect()
                             }
@@ -825,7 +833,7 @@ fn show_weight_matrices(
                     for r in 0..layer.out_dim {
                         let y = rect.min.y + top_header + r as f32 * cell_h;
                         let row_lbl = if li == net.layers.len() - 1 {
-                            OUTPUT_LABELS[r].to_string()
+                            OUTPUT_LABELS.get(r).copied().unwrap_or("OUT").to_string()
                         } else {
                             format!("H{}[{r}]", li + 1)
                         };
@@ -856,7 +864,7 @@ fn show_weight_matrices(
                                     egui::StrokeKind::Inside,
                                 );
                                 let src = if li == 0 {
-                                    INPUT_LABELS[c].to_string()
+                                    INPUT_LABELS.get(c).copied().unwrap_or("IN").to_string()
                                 } else {
                                     format!("H{li}[{c}]")
                                 };

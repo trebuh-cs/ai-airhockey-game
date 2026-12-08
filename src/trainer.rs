@@ -269,11 +269,12 @@ fn trainer_loop(
 
         // Progressive opponent curriculum scaled cleanly by real benchmark Elo
         let curriculum_level = ((current_elo - 880.0) / 820.0).clamp(0.20, 0.95);
+        // Gentle dimension scaling keeps deep 3-layer brains (1000-3000+ params) rock-solid
+        let dim_scale = (520.0 / (dim as f32).max(200.0)).powf(0.22).clamp(0.62, 1.08);
         let sigma = if cfg.adaptive_sigma {
-            // Slightly broader exploration early, tighter refinement at high Elo
-            (cfg.base_sigma * (1.15 - 0.55 * curriculum_level)).clamp(0.035, 0.22)
+            (cfg.base_sigma * dim_scale * (1.15 - 0.55 * curriculum_level)).clamp(0.03, 0.22)
         } else {
-            cfg.base_sigma
+            cfg.base_sigma * dim_scale
         };
 
         // 1. Build ONE shared batch of scenarios for this generation (Common Random Numbers!)
@@ -648,24 +649,39 @@ fn evaluate_on_batch(
         let mut touches = 0u32;
         let mut saves = 0u32;
         let mut strike_cap = 0.0_f32;
+        let mut power_strikes = 0u32;
 
         for tick in 0..match_ticks {
             let obs_l = env.observe(Side::Left);
-            let vel_l = AirHockeyEnv::action_to_world_vel(Side::Left, net.forward_fast(&obs_l));
+            let (vel_l, strike_l) =
+                AirHockeyEnv::action_to_world_cmd(Side::Left, net.forward_fast(&obs_l));
 
-            let vel_r = match sc.opponent {
-                ScenarioOpponent::Scripted(bot) => bot.decide_vel(&env, Side::Right),
+            let (vel_r, strike_r) = match sc.opponent {
+                ScenarioOpponent::Scripted(bot) => bot.decide_cmd(&env, Side::Right),
                 ScenarioOpponent::HofIdx(i) => {
                     if let Some(opp_net) = hof.get(i) {
                         let obs_r = env.observe(Side::Right);
-                        AirHockeyEnv::action_to_world_vel(Side::Right, opp_net.forward_fast(&obs_r))
+                        AirHockeyEnv::action_to_world_cmd(Side::Right, opp_net.forward_fast(&obs_r))
                     } else {
-                        ScriptedBot::CLUB.decide_vel(&env, Side::Right)
+                        ScriptedBot::CLUB.decide_cmd(&env, Side::Right)
                     }
                 }
             };
 
-            let ev = env.step(vel_l, vel_r, FIXED_DT, true);
+            let ev = env.step(vel_l, strike_l, vel_r, strike_r, FIXED_DT, true);
+
+            // Reward genuine precision-timed Power Strikes & stacked Clashes; lightly penalize wild whiffs
+            if ev.power_strike_by == Some(Side::Left) && power_strikes < 3 {
+                power_strikes += 1;
+                fit += 18.0 + 10.0 * ev.power_strike_stack as f32;
+            } else if ev.strike_armed_by == Some(Side::Left) {
+                let d_puck = ((env.puck.pos.x - env.left.pos.x).powi(2)
+                    + (env.puck.pos.y - env.left.pos.y).powi(2))
+                .sqrt();
+                if d_puck > 0.34 {
+                    fit -= 0.45;
+                }
+            }
 
             // 1. Strike quality reward (capped so it cannot stall-farm touches)
             if ev.left_hit_puck {
@@ -885,9 +901,10 @@ pub fn run_benchmark_elo(net: &NeuralNet) -> (f32, f32, f32, f32) {
         let mut left_touches = 0u32;
         for _ in 0..420 {
             let obs_l = env.observe(Side::Left);
-            let vel_l = AirHockeyEnv::action_to_world_vel(Side::Left, net.forward_fast(&obs_l));
-            let vel_r = bot.decide_vel(&env, Side::Right);
-            let ev = env.step(vel_l, vel_r, FIXED_DT, true);
+            let (vel_l, strike_l) =
+                AirHockeyEnv::action_to_world_cmd(Side::Left, net.forward_fast(&obs_l));
+            let (vel_r, strike_r) = bot.decide_cmd(&env, Side::Right);
+            let ev = env.step(vel_l, strike_l, vel_r, strike_r, FIXED_DT, true);
             if ev.left_hit_puck {
                 left_touches += 1;
             }
@@ -925,7 +942,7 @@ mod tests {
     #[test]
     fn adam_es_trainer_learns_real_air_hockey_fast() {
         let mut rng = SmallRng::seed_from_u64(1337);
-        let brain = BrainFile::new("ES-BENCH", &[16, 12], &mut rng);
+        let brain = BrainFile::new("ES-DEEP-BENCH", &[24, 16, 12], &mut rng);
         let (elo0, wr0, gf0, ga0) = run_benchmark_elo(&brain.net);
         println!(
             "BEFORE: ELO={elo0:.1} WR={:.0}% GF={gf0:.2} GA={ga0:.2}",
