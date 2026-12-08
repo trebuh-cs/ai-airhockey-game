@@ -1,44 +1,52 @@
-/// Table dimensions in simulation units.
+/// Larger table dimensions in simulation units (~55% more playable rink area).
 /// Horizontal table: X in [-HALF_W, HALF_W], Y in [-HALF_H, HALF_H].
 /// Left player defends X = -HALF_W; Right player defends X = +HALF_W.
-pub const HALF_W: f32 = 1.0;
-pub const HALF_H: f32 = 0.56;
-pub const CORNER_RADIUS: f32 = 0.14;
-pub const GOAL_HALF_H: f32 = 0.185;
-pub const GOAL_DEPTH: f32 = 0.11;
+pub const HALF_W: f32 = 1.24;
+pub const HALF_H: f32 = 0.70;
+pub const CORNER_RADIUS: f32 = 0.16;
+pub const GOAL_HALF_H: f32 = 0.215;
+pub const GOAL_DEPTH: f32 = 0.12;
 
 pub const MALLET_RADIUS: f32 = 0.072;
 pub const PUCK_RADIUS: f32 = 0.044;
 
-// Base ball speed tuned to ~70% of original (3.65 -> 2.55) for crisp, readable rallies,
-// making timed Power-Strikes and stacked Clashes feel dramatically faster and more impactful.
-pub const MAX_MALLET_SPEED: f32 = 1.90;
-pub const MAX_HUMAN_TRACK_SPEED: f32 = 18.0; // Snappy 1:1 cursor tracking; impact capped to MAX_MALLET_SPEED
-pub const MALLET_ACCEL: f32 = 24.0;
-pub const BASE_MAX_PUCK_SPEED: f32 = 2.55;
-pub const ABSOLUTE_MAX_PUCK_SPEED: f32 = 6.20;
-pub const PUCK_DAMPING_PER_SEC: f32 = 0.992;
-pub const WALL_RESTITUTION: f32 = 0.91;
-pub const MALLET_RESTITUTION: f32 = 0.88;
+// Base ball speed lowered to ~70% of previous (2.55 -> 1.78).
+// Alternating touches between players continuously build `speed_level` (walls do NOT break it!).
+pub const BASE_PUCK_SPEED: f32 = 1.78;
+pub const SPEED_STEP_BASE: f32 = 0.135; // +0.135 per speed level up to 20
+pub const SPEED_STEP_HIGH: f32 = 0.095; // +0.095 per speed level above 20
+pub const ABSOLUTE_MAX_PUCK_SPEED: f32 = 7.40;
 
-// Timed Power-Strike / Clash mechanic timing constants (seconds)
-pub const STRIKE_WINDOW: f32 = 0.135;         // Active pre-hit timing window (~8 frames)
-pub const STRIKE_GRACE_AFTER_HIT: f32 = 0.06; // Tiny post-contact human forgiveness (~3.5 frames)
-pub const STRIKE_COOLDOWN: f32 = 0.34;        // Recovery between clicks (~20 frames)
-pub const MAX_CLASH_STACK: u32 = 6;
+pub const MAX_MALLET_SPEED: f32 = 2.05;
+pub const MAX_HUMAN_TRACK_SPEED: f32 = 22.0; // Instant 1:1 cursor tracking; impact capped to MAX_MALLET_SPEED
+pub const MALLET_ACCEL: f32 = 26.0;
+pub const PUCK_DAMPING_PER_SEC: f32 = 0.996; // Very low air-table friction so rally speed stays alive
+pub const WALL_RESTITUTION: f32 = 0.96;
+pub const MALLET_RESTITUTION: f32 = 0.90;
+
+// Timed Click-Hit / Overdrive Breaker mechanic
+pub const STRIKE_WINDOW: f32 = 0.14;           // Active pre-hit click window (~8.5 frames)
+pub const STRIKE_GRACE_AFTER_HIT: f32 = 0.055; // Brief post-hit human grace for standard hits
+pub const STRIKE_COOLDOWN: f32 = 0.34;         // Recovery between click attempts
+pub const OVERDRIVE_SPEED_THRESHOLD: u32 = 20; // Speed 20+ click-hit arms Guard-Break Disable!
+pub const DISABLE_DURATION: f32 = 2.6;         // Enemy disabled for 2.6s if they fail to parry Breaker
 
 pub const FIXED_DT: f32 = 1.0 / 60.0;
-pub const PHYSICS_SUBSTEPS: usize = 6;
+pub const BASE_PHYSICS_SUBSTEPS: usize = 6;
 
-pub const HEATMAP_COLS: usize = 32;
-pub const HEATMAP_ROWS: usize = 18;
+pub const HEATMAP_COLS: usize = 34;
+pub const HEATMAP_ROWS: usize = 20;
 
+/// Compute the target puck speed for a given rally `speed_level`.
 #[inline]
-pub fn clash_speed_for_stack(stack: u32) -> f32 {
-    if stack == 0 {
-        BASE_MAX_PUCK_SPEED
+pub fn speed_for_level(level: u32) -> f32 {
+    if level <= OVERDRIVE_SPEED_THRESHOLD {
+        BASE_PUCK_SPEED + level as f32 * SPEED_STEP_BASE
     } else {
-        (BASE_MAX_PUCK_SPEED * (1.42 + 0.28 * (stack - 1) as f32)).min(ABSOLUTE_MAX_PUCK_SPEED)
+        (BASE_PUCK_SPEED
+            + OVERDRIVE_SPEED_THRESHOLD as f32 * SPEED_STEP_BASE
+            + (level - OVERDRIVE_SPEED_THRESHOLD) as f32 * SPEED_STEP_HIGH)
+            .min(ABSOLUTE_MAX_PUCK_SPEED)
     }
 }
 
@@ -49,6 +57,7 @@ pub enum Side {
 }
 
 impl Side {
+    #[inline]
     pub fn opponent(self) -> Self {
         match self {
             Side::Left => Side::Right,
@@ -135,6 +144,14 @@ pub struct ImpactRipple {
     pub is_accent: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BannerKind {
+    PowerStrike,
+    BreakerArmed,
+    ClashParry,
+    Disabled,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct StepEvents {
     pub scored_by: Option<Side>,
@@ -145,10 +162,14 @@ pub struct StepEvents {
     pub left_saved: bool,
     pub right_saved: bool,
     pub wall_hit: bool,
+    pub shield_bounce_by: Option<Side>,
     pub hit_intensity: f32,
     pub power_strike_by: Option<Side>,
-    pub power_strike_stack: u32,
+    pub power_strike_parry: bool,
+    pub power_strike_armed_breaker: bool,
+    pub disabled_player: Option<Side>,
     pub strike_armed_by: Option<Side>,
+    pub speed_level: u32,
 }
 
 impl Default for StepEvents {
@@ -162,17 +183,20 @@ impl Default for StepEvents {
             left_saved: false,
             right_saved: false,
             wall_hit: false,
+            shield_bounce_by: None,
             hit_intensity: 0.0,
             power_strike_by: None,
-            power_strike_stack: 0,
+            power_strike_parry: false,
+            power_strike_armed_breaker: false,
+            disabled_player: None,
             strike_armed_by: None,
+            speed_level: 0,
         }
     }
 }
 
 /// Complete air hockey match state.
-/// Lean enough to simulate tens of thousands of matches per second when `track_fx = false`,
-/// and rich with visual telemetry + hit-stop frames when `track_fx = true`.
+/// Fast headless simulation when `track_fx = false`; rich hit-stop & visual telemetry when `track_fx = true`.
 #[derive(Clone, Debug)]
 pub struct AirHockeyEnv {
     pub left: Body,
@@ -190,17 +214,26 @@ pub struct AirHockeyEnv {
     pub stall_ticks: u32,
     pub track_fx: bool,
 
-    // Timed Power-Strike & Stacking Clash state
+    // Alternating-touch rally speed system (only resets on a Goal!)
+    pub speed_level: u32,
+    pub last_speed_touch: Option<Side>,
+    /// Set when a player lands a Click-Hit at `speed_level >= 20`.
+    /// If the opponent touches the puck without landing a Click-Hit, the opponent is disabled!
+    pub overdrive_armed_by: Option<Side>,
+
+    // Per-side Click-Hit & Disabled timers
     pub left_strike_window: f32,
     pub left_strike_cooldown: f32,
     pub left_recent_hit_timer: f32,
+    pub left_recent_hit_alternated: bool,
+    pub left_disabled_timer: f32,
+
     pub right_strike_window: f32,
     pub right_strike_cooldown: f32,
     pub right_recent_hit_timer: f32,
+    pub right_recent_hit_alternated: bool,
+    pub right_disabled_timer: f32,
 
-    pub clash_stack: u32,
-    pub clash_last_hitter: Option<Side>,
-    pub dynamic_speed_cap: f32,
     pub hit_stop_frames: u32,
 
     // Visual telemetry (only populated when track_fx == true)
@@ -210,22 +243,23 @@ pub struct AirHockeyEnv {
     pub heatmap: Vec<f32>,
     pub left_target_vel: Vec2,
     pub right_target_vel: Vec2,
-    pub clash_banner_timer: f32,
-    pub clash_banner_pos: Vec2,
-    pub clash_banner_stack: u32,
-    pub clash_banner_is_left: bool,
+    pub banner_timer: f32,
+    pub banner_pos: Vec2,
+    pub banner_kind: BannerKind,
+    pub banner_speed_lvl: u32,
+    pub banner_is_left: bool,
 }
 
 impl AirHockeyEnv {
     pub fn new(track_fx: bool) -> Self {
         let mut env = Self {
             left: Body {
-                pos: Vec2::new(-0.62, 0.0),
+                pos: Vec2::new(-0.78, 0.0),
                 vel: Vec2::ZERO,
                 radius: MALLET_RADIUS,
             },
             right: Body {
-                pos: Vec2::new(0.62, 0.0),
+                pos: Vec2::new(0.78, 0.0),
                 vel: Vec2::ZERO,
                 radius: MALLET_RADIUS,
             },
@@ -245,18 +279,22 @@ impl AirHockeyEnv {
             screen_shake: 0.0,
             stall_ticks: 0,
             track_fx,
+            speed_level: 0,
+            last_speed_touch: None,
+            overdrive_armed_by: None,
             left_strike_window: 0.0,
             left_strike_cooldown: 0.0,
             left_recent_hit_timer: 0.0,
+            left_recent_hit_alternated: false,
+            left_disabled_timer: 0.0,
             right_strike_window: 0.0,
             right_strike_cooldown: 0.0,
             right_recent_hit_timer: 0.0,
-            clash_stack: 0,
-            clash_last_hitter: None,
-            dynamic_speed_cap: BASE_MAX_PUCK_SPEED,
+            right_recent_hit_alternated: false,
+            right_disabled_timer: 0.0,
             hit_stop_frames: 0,
             puck_trail: if track_fx {
-                Vec::with_capacity(44)
+                Vec::with_capacity(48)
             } else {
                 Vec::new()
             },
@@ -269,13 +307,27 @@ impl AirHockeyEnv {
             },
             left_target_vel: Vec2::ZERO,
             right_target_vel: Vec2::ZERO,
-            clash_banner_timer: 0.0,
-            clash_banner_pos: Vec2::ZERO,
-            clash_banner_stack: 0,
-            clash_banner_is_left: true,
+            banner_timer: 0.0,
+            banner_pos: Vec2::ZERO,
+            banner_kind: BannerKind::PowerStrike,
+            banner_speed_lvl: 0,
+            banner_is_left: true,
         };
         env.reset_faceoff(None, 0.0, 0.0);
         env
+    }
+
+    #[inline]
+    pub fn is_disabled(&self, side: Side) -> bool {
+        match side {
+            Side::Left => self.left_disabled_timer > 0.0,
+            Side::Right => self.right_disabled_timer > 0.0,
+        }
+    }
+
+    #[inline]
+    pub fn is_goal_sealed(&self, owner: Side) -> bool {
+        self.last_touch == Some(owner)
     }
 
     pub fn reset_match(&mut self) {
@@ -288,7 +340,7 @@ impl AirHockeyEnv {
         self.goal_pause_timer = 0.0;
         self.screen_shake = 0.0;
         self.hit_stop_frames = 0;
-        self.clash_banner_timer = 0.0;
+        self.banner_timer = 0.0;
         self.puck_trail.clear();
         self.sparks.clear();
         self.ripples.clear();
@@ -299,39 +351,63 @@ impl AirHockeyEnv {
     }
 
     pub fn reset_faceoff(&mut self, serve_to: Option<Side>, init_vx: f32, init_vy: f32) {
-        self.left.pos = Vec2::new(-0.62, 0.0);
+        self.left.pos = Vec2::new(-0.78, 0.0);
         self.left.vel = Vec2::ZERO;
-        self.right.pos = Vec2::new(0.62, 0.0);
+        self.right.pos = Vec2::new(0.78, 0.0);
         self.right.vel = Vec2::ZERO;
         self.puck.pos = match serve_to {
-            Some(Side::Left) => Vec2::new(-0.22, 0.0),
-            Some(Side::Right) => Vec2::new(0.22, 0.0),
+            Some(Side::Left) => Vec2::new(-0.28, 0.0),
+            Some(Side::Right) => Vec2::new(0.28, 0.0),
             None => Vec2::ZERO,
         };
         self.puck.vel = Vec2::new(init_vx, init_vy);
         self.last_touch = None;
         self.rally_ticks = 0;
         self.stall_ticks = 0;
+
+        // Only a goal / face-off resets speed buildup, breaker state, and disable timers
+        self.speed_level = 0;
+        self.last_speed_touch = None;
+        self.overdrive_armed_by = None;
+
         self.left_strike_window = 0.0;
         self.left_strike_cooldown = 0.0;
         self.left_recent_hit_timer = 0.0;
+        self.left_recent_hit_alternated = false;
+        self.left_disabled_timer = 0.0;
+
         self.right_strike_window = 0.0;
         self.right_strike_cooldown = 0.0;
         self.right_recent_hit_timer = 0.0;
-        self.clash_stack = 0;
-        self.clash_last_hitter = None;
-        self.dynamic_speed_cap = BASE_MAX_PUCK_SPEED;
+        self.right_recent_hit_alternated = false;
+        self.right_disabled_timer = 0.0;
+
         self.hit_stop_frames = 0;
         self.puck_trail.clear();
     }
 
-    /// Extract the 16 canonical neural inputs from the perspective of `side`.
-    /// Right-side inputs are horizontally mirrored so any brain plays symmetrically on either side.
+    /// Extract 20 high-signal canonical tactical inputs from the perspective of `side`.
+    /// Includes bounce-aware intercept predictions, contact ETA, rally speed level,
+    /// Breaker threat indicator, and disabled-player status.
     #[inline]
-    pub fn observe(&self, side: Side) -> [f32; 16] {
-        let (me, opp, sign, my_cd) = match side {
-            Side::Left => (&self.left, &self.right, 1.0_f32, self.left_strike_cooldown),
-            Side::Right => (&self.right, &self.left, -1.0_f32, self.right_strike_cooldown),
+    pub fn observe(&self, side: Side) -> [f32; 20] {
+        let (me, opp, sign, my_cd, my_dis, opp_dis) = match side {
+            Side::Left => (
+                &self.left,
+                &self.right,
+                1.0_f32,
+                self.left_strike_cooldown,
+                self.left_disabled_timer,
+                self.right_disabled_timer,
+            ),
+            Side::Right => (
+                &self.right,
+                &self.left,
+                -1.0_f32,
+                self.right_strike_cooldown,
+                self.right_disabled_timer,
+                self.left_disabled_timer,
+            ),
         };
 
         let sx = me.pos.x * sign;
@@ -347,15 +423,60 @@ impl AirHockeyEnv {
         let ox = opp.pos.x * sign;
         let oy = opp.pos.y;
 
-        let rel_x = (px - sx) / HALF_W;
-        let rel_y = (py - sy) / HALF_H;
-        let dist = ((px - sx).powi(2) + (py - sy).powi(2)).sqrt() / HALF_W;
+        let dx = px - sx;
+        let dy = py - sy;
+        let dist = (dx * dx + dy * dy).sqrt();
 
-        let clash_norm = (self.clash_stack as f32 / 4.0).clamp(0.0, 1.5);
+        // Bounce-aware predicted puck Y when crossing my current X (if approaching)
+        let intercept_y = if pvx < -0.15 && px > sx {
+            let t = ((sx - px) / pvx).clamp(0.0, 1.5);
+            reflect_y(py + pvy * t)
+        } else {
+            py
+        };
+
+        // Bounce-aware predicted puck Y at my goal line (-HALF_W)
+        let goal_line_y = if pvx < -0.15 {
+            let t = ((-HALF_W - px) / pvx).clamp(0.0, 2.0);
+            reflect_y(py + pvy * t)
+        } else {
+            py * 0.5
+        };
+
+        // Estimated closing time-to-contact (crucial for timing Click-Hits & Breaker parries!)
+        let rel_vx = pvx - svx;
+        let rel_vy = pvy - svy;
+        let closing_speed = if dist > 1e-4 {
+            (-(dx * rel_vx + dy * rel_vy) / dist).max(0.0)
+        } else {
+            0.0
+        };
+        let surface_gap = (dist - (MALLET_RADIUS + PUCK_RADIUS)).max(0.0);
+        let t_contact = if closing_speed > 0.1 {
+            (surface_gap / closing_speed).clamp(0.0, 1.0)
+        } else {
+            (surface_gap / 1.5).clamp(0.0, 1.0)
+        };
+        // Map so +1.0 = imminent contact right now, -1.0 = far away
+        let contact_urgency = 1.0 - 2.0 * t_contact;
+
+        let spd_norm = (self.speed_level as f32 / OVERDRIVE_SPEED_THRESHOLD as f32).clamp(0.0, 2.0);
+        let breaker_signal = match self.overdrive_armed_by {
+            Some(s) if s == side.opponent() => 1.0, // Incoming lethal Breaker! Parry or get disabled!
+            Some(_) => -1.0,                        // Our own Breaker is active!
+            None => 0.0,
+        };
         let strike_ready = if my_cd <= 0.001 {
             1.0
         } else {
             (1.0 - 2.0 * (my_cd / STRIKE_COOLDOWN)).clamp(-1.0, 1.0)
+        };
+        let disable_signal = if opp_dis > 0.0 {
+            (opp_dis / DISABLE_DURATION).clamp(0.2, 1.0)
+        } else if my_dis > 0.0 {
+            -(my_dis / DISABLE_DURATION).clamp(0.2, 1.0)
+        } else {
+            0.0
         };
 
         [
@@ -365,20 +486,23 @@ impl AirHockeyEnv {
             (svy / MAX_MALLET_SPEED).clamp(-1.2, 1.2),               // 3: self_vy
             (px / HALF_W).clamp(-1.1, 1.1),                          // 4: puck_x
             (py / HALF_H).clamp(-1.0, 1.0),                          // 5: puck_y
-            (pvx / BASE_MAX_PUCK_SPEED).clamp(-2.4, 2.4),            // 6: puck_vx
-            (pvy / BASE_MAX_PUCK_SPEED).clamp(-2.4, 2.4),            // 7: puck_vy
-            rel_x.clamp(-2.0, 2.0),                                  // 8: rel_puck_x
-            rel_y.clamp(-2.0, 2.0),                                  // 9: rel_puck_y
-            dist.clamp(0.0, 2.0) - 0.5,                              // 10: puck_dist
-            ((ox - 0.5 * HALF_W) / (0.5 * HALF_W)).clamp(-1.0, 1.0), // 11: opp_x
-            (oy / HALF_H).clamp(-1.0, 1.0),                          // 12: opp_y
-            if px <= 0.0 { 1.0 } else { -1.0 },                      // 13: puck_in_own_half
-            clash_norm,                                              // 14: clash_stack level
-            strike_ready,                                            // 15: strike cooldown ready
+            (pvx / (BASE_PUCK_SPEED * 1.5)).clamp(-2.8, 2.8),        // 6: puck_vx
+            (pvy / (BASE_PUCK_SPEED * 1.5)).clamp(-2.8, 2.8),        // 7: puck_vy
+            (dx / HALF_W).clamp(-2.0, 2.0),                          // 8: rel_puck_x
+            (dy / HALF_H).clamp(-2.0, 2.0),                          // 9: rel_puck_y
+            (dist / HALF_W).clamp(0.0, 2.0) - 0.5,                   // 10: puck_dist
+            (intercept_y / HALF_H).clamp(-1.0, 1.0),                 // 11: intercept_y (bounce-aware!)
+            (goal_line_y / HALF_H).clamp(-1.0, 1.0),                 // 12: goal_line_y (bounce-aware!)
+            contact_urgency.clamp(-1.0, 1.0),                        // 13: time_to_contact urgency
+            ((ox - 0.5 * HALF_W) / (0.5 * HALF_W)).clamp(-1.0, 1.0), // 14: opp_x
+            (oy / HALF_H).clamp(-1.0, 1.0),                          // 15: opp_y
+            spd_norm,                                                // 16: speed_level / 20
+            breaker_signal,                                          // 17: incoming/active Breaker
+            strike_ready,                                            // 18: click-hit cooldown ready
+            disable_signal,                                          // 19: disabled state
         ]
     }
 
-    /// Convert canonical neural outputs [vx, vy, strike_logit] into world velocity & strike trigger.
     #[inline]
     pub fn action_to_world_cmd(side: Side, out: [f32; 3]) -> (Vec2, bool) {
         let sign = match side {
@@ -390,11 +514,10 @@ impl AirHockeyEnv {
             out[1].clamp(-1.0, 1.0) * MAX_MALLET_SPEED,
         )
         .clamp_len(MAX_MALLET_SPEED);
-        let trigger_strike = out[2] > 0.45;
+        let trigger_strike = out[2] > 0.42;
         (vel, trigger_strike)
     }
 
-    /// Step simulation where Left is controlled by snappy human cursor + Left Mouse Button strike.
     pub fn step_human_left(
         &mut self,
         left_target_pos: Vec2,
@@ -414,7 +537,6 @@ impl AirHockeyEnv {
         )
     }
 
-    /// Step simulation with AI/velocity controls on both sides.
     pub fn step(
         &mut self,
         left_vel_cmd: Vec2,
@@ -446,7 +568,10 @@ impl AirHockeyEnv {
         dt: f32,
         instant_reset_on_goal: bool,
     ) -> StepEvents {
-        let mut events = StepEvents::default();
+        let mut events = StepEvents {
+            speed_level: self.speed_level,
+            ..Default::default()
+        };
         self.ticks += 1;
         self.left_target_vel = left_vel_cmd;
         self.right_target_vel = right_vel_cmd;
@@ -458,8 +583,9 @@ impl AirHockeyEnv {
         // Hit-stop impact freeze frames (interactive visual play only — never slows training!)
         if self.track_fx && self.hit_stop_frames > 0 {
             self.hit_stop_frames -= 1;
-            // Allow player to queue a counter-strike arm even during hit-stop
-            if left_strike_cmd && self.left_strike_cooldown <= 0.0 {
+            // Buffer human click during hit-stop so inputs are never dropped
+            if left_strike_cmd && !self.is_disabled(Side::Left) && self.left_strike_cooldown <= 0.0
+            {
                 self.left_strike_window = STRIKE_WINDOW;
                 self.left_strike_cooldown = STRIKE_COOLDOWN;
                 events.strike_armed_by = Some(Side::Left);
@@ -467,7 +593,7 @@ impl AirHockeyEnv {
             return events;
         }
 
-        // Goal celebration pause (in interactive play mode)
+        // Goal celebration pause
         if self.goal_pause_timer > 0.0 {
             self.goal_pause_timer = (self.goal_pause_timer - dt).max(0.0);
             if let Some(target_pos) = human_left_pos {
@@ -484,31 +610,37 @@ impl AirHockeyEnv {
             return events;
         }
 
-        // Tick strike timers
+        // Tick per-side timers
         self.left_strike_window = (self.left_strike_window - dt).max(0.0);
         self.left_strike_cooldown = (self.left_strike_cooldown - dt).max(0.0);
         self.left_recent_hit_timer = (self.left_recent_hit_timer - dt).max(0.0);
+        self.left_disabled_timer = (self.left_disabled_timer - dt).max(0.0);
 
         self.right_strike_window = (self.right_strike_window - dt).max(0.0);
         self.right_strike_cooldown = (self.right_strike_cooldown - dt).max(0.0);
         self.right_recent_hit_timer = (self.right_recent_hit_timer - dt).max(0.0);
+        self.right_disabled_timer = (self.right_disabled_timer - dt).max(0.0);
 
-        // Process Strike Triggers (including tiny post-contact human grace window!)
-        if left_strike_cmd && self.left_strike_cooldown <= 0.0 {
+        // Process Click-Hit triggers (disabled players cannot arm strikes)
+        if left_strike_cmd && !self.is_disabled(Side::Left) && self.left_strike_cooldown <= 0.0 {
             self.left_strike_cooldown = STRIKE_COOLDOWN;
             if self.left_recent_hit_timer > 0.0 && self.last_touch == Some(Side::Left) {
                 self.left_recent_hit_timer = 0.0;
-                self.apply_power_strike(Side::Left, &mut events);
+                let extra_inc = self.left_recent_hit_alternated;
+                self.left_recent_hit_alternated = false;
+                self.apply_retroactive_power_strike(Side::Left, extra_inc, &mut events);
             } else {
                 self.left_strike_window = STRIKE_WINDOW;
                 events.strike_armed_by = Some(Side::Left);
             }
         }
-        if right_strike_cmd && self.right_strike_cooldown <= 0.0 {
+        if right_strike_cmd && !self.is_disabled(Side::Right) && self.right_strike_cooldown <= 0.0 {
             self.right_strike_cooldown = STRIKE_COOLDOWN;
             if self.right_recent_hit_timer > 0.0 && self.last_touch == Some(Side::Right) {
                 self.right_recent_hit_timer = 0.0;
-                self.apply_power_strike(Side::Right, &mut events);
+                let extra_inc = self.right_recent_hit_alternated;
+                self.right_recent_hit_alternated = false;
+                self.apply_retroactive_power_strike(Side::Right, extra_inc, &mut events);
             } else {
                 self.right_strike_window = STRIKE_WINDOW;
                 if events.strike_armed_by.is_none() {
@@ -517,16 +649,12 @@ impl AirHockeyEnv {
             }
         }
 
-        // Smoothly bleed dynamic speed cap back toward base cap once clash stack resets to 0
-        if self.clash_stack == 0 && self.dynamic_speed_cap > BASE_MAX_PUCK_SPEED {
-            self.dynamic_speed_cap = (self.dynamic_speed_cap - dt * 5.0).max(BASE_MAX_PUCK_SPEED);
-        }
-
-        // Use extra substeps when human paddle moves rapidly or puck is in Clash overdrive
-        let substeps = if human_left_pos.is_some() || self.clash_stack > 0 {
-            PHYSICS_SUBSTEPS * 2
+        // Dynamic substepping prevents tunneling even at SPD 30+ (7.4 speed!)
+        let cur_speed_cap = speed_for_level(self.speed_level);
+        let substeps = if self.speed_level >= 16 || human_left_pos.is_some() {
+            BASE_PHYSICS_SUBSTEPS * 2
         } else {
-            PHYSICS_SUBSTEPS
+            BASE_PHYSICS_SUBSTEPS
         };
         let sub_dt = dt / substeps as f32;
         let damp = PUCK_DAMPING_PER_SEC.powf(sub_dt * 60.0);
@@ -547,7 +675,7 @@ impl AirHockeyEnv {
         });
 
         for s in 0..substeps {
-            // 1. Update mallets
+            // 1. Update mallets (players can still reposition while disabled, just cannot interact with puck)
             if let Some(end_pos) = human_end {
                 let t = (s + 1) as f32 / substeps as f32;
                 let prev = self.left.pos;
@@ -569,71 +697,21 @@ impl AirHockeyEnv {
             self.puck.pos.y += self.puck.vel.y * sub_dt;
             self.puck.vel.x *= damp;
             self.puck.vel.y *= damp;
-            self.puck.vel = self.puck.vel.clamp_len(self.dynamic_speed_cap);
+            let live_cap = speed_for_level(self.speed_level);
+            self.puck.vel = self.puck.vel.clamp_len(live_cap.max(cur_speed_cap));
 
-            // 3. Left Mallet-Puck collision
-            let pre_vx = self.puck.vel.x;
-            if let Some((impact_pos, intensity)) =
-                resolve_mallet_puck(&self.left, &mut self.puck, self.dynamic_speed_cap)
-            {
-                events.left_hit_puck = true;
-                events.hit_intensity = events.hit_intensity.max(intensity);
-                self.last_touch = Some(Side::Left);
-
-                if self.left_strike_window > 0.0 {
-                    self.left_strike_window = 0.0;
-                    self.left_recent_hit_timer = 0.0;
-                    self.apply_power_strike(Side::Left, &mut events);
-                } else {
-                    // Normal contact resets Clash stack and opens tiny post-hit click grace
-                    self.clash_stack = 0;
-                    self.clash_last_hitter = None;
-                    self.left_recent_hit_timer = STRIKE_GRACE_AFTER_HIT;
-                    if self.track_fx && intensity > 0.10 {
-                        self.spawn_impact(impact_pos, intensity, true);
-                    }
-                }
-
-                if self.puck.vel.x > 0.2 {
-                    events.left_shot_speed = events.left_shot_speed.max(self.puck.vel.x);
-                }
-                if pre_vx < -0.40 && self.puck.vel.x > 0.15 {
-                    events.left_saved = true;
-                }
+            // 3. Left Mallet-Puck interaction (skipped completely if Left is disabled!)
+            if !self.is_disabled(Side::Left) && overlaps(&self.left, &self.puck) {
+                self.handle_mallet_contact(Side::Left, &mut events);
             }
 
-            // 4. Right Mallet-Puck collision
-            let pre_vx = self.puck.vel.x;
-            if let Some((impact_pos, intensity)) =
-                resolve_mallet_puck(&self.right, &mut self.puck, self.dynamic_speed_cap)
-            {
-                events.right_hit_puck = true;
-                events.hit_intensity = events.hit_intensity.max(intensity);
-                self.last_touch = Some(Side::Right);
-
-                if self.right_strike_window > 0.0 {
-                    self.right_strike_window = 0.0;
-                    self.right_recent_hit_timer = 0.0;
-                    self.apply_power_strike(Side::Right, &mut events);
-                } else {
-                    self.clash_stack = 0;
-                    self.clash_last_hitter = None;
-                    self.right_recent_hit_timer = STRIKE_GRACE_AFTER_HIT;
-                    if self.track_fx && intensity > 0.10 {
-                        self.spawn_impact(impact_pos, intensity, false);
-                    }
-                }
-
-                if self.puck.vel.x < -0.2 {
-                    events.right_shot_speed = events.right_shot_speed.max(-self.puck.vel.x);
-                }
-                if pre_vx > 0.40 && self.puck.vel.x < -0.15 {
-                    events.right_saved = true;
-                }
+            // 4. Right Mallet-Puck interaction (skipped completely if Right is disabled!)
+            if !self.is_disabled(Side::Right) && overlaps(&self.right, &self.puck) {
+                self.handle_mallet_contact(Side::Right, &mut events);
             }
 
-            // 5. Puck-Wall & Rounded Corner collisions + Goal detection
-            match resolve_puck_walls(&mut self.puck) {
+            // 5. Puck-Wall, Rounded Corners, Sealed Own-Goal Shield Wall, and Goal detection
+            match resolve_puck_walls(&mut self.puck, self.last_touch) {
                 WallResult::Goal(scorer) => {
                     events.scored_by = Some(scorer);
                     match scorer {
@@ -642,9 +720,11 @@ impl AirHockeyEnv {
                     }
                     self.last_scorer = Some(scorer);
                     self.longest_rally_ticks = self.longest_rally_ticks.max(self.rally_ticks);
-                    self.clash_stack = 0;
-                    self.clash_last_hitter = None;
-                    self.dynamic_speed_cap = BASE_MAX_PUCK_SPEED;
+
+                    // ONLY a goal ends the rally speedup!
+                    self.speed_level = 0;
+                    self.last_speed_touch = None;
+                    self.overdrive_armed_by = None;
 
                     if self.track_fx {
                         let gx = if scorer == Side::Left { HALF_W } else { -HALF_W };
@@ -652,7 +732,7 @@ impl AirHockeyEnv {
                             Vec2::new(gx, self.puck.pos.y.clamp(-GOAL_HALF_H, GOAL_HALF_H)),
                             scorer == Side::Left,
                         );
-                        self.screen_shake = 0.024;
+                        self.screen_shake = 0.026;
                     }
 
                     if instant_reset_on_goal {
@@ -663,13 +743,20 @@ impl AirHockeyEnv {
                     }
                     break;
                 }
+                WallResult::ShieldBounce(impact_pos, intensity, owner) => {
+                    // Own-goal shield wall saved the goal! Does NOT break speed_level!
+                    events.wall_hit = true;
+                    events.shield_bounce_by = Some(owner);
+                    events.hit_intensity = events.hit_intensity.max(intensity);
+                    if self.track_fx {
+                        self.spawn_impact(impact_pos, intensity.max(0.6), owner == Side::Left);
+                    }
+                }
                 WallResult::Bounce(impact_pos, intensity) => {
+                    // Walls do NOT break rally speedup or Breaker state!
                     events.wall_hit = true;
                     events.hit_intensity = events.hit_intensity.max(intensity);
-                    // Hitting ANY wall breaks the Clash chain so stacking requires clean mid-air returns!
-                    self.clash_stack = 0;
-                    self.clash_last_hitter = None;
-                    if self.track_fx && intensity > 0.28 {
+                    if self.track_fx && intensity > 0.25 {
                         self.spawn_impact(impact_pos, intensity * 0.55, false);
                     }
                 }
@@ -677,14 +764,16 @@ impl AirHockeyEnv {
             }
         }
 
+        events.speed_level = self.speed_level;
+
         // Rally & anti-stall tracking
         self.rally_ticks += 1;
         if self.puck.vel.len_sq() < 0.005 {
             self.stall_ticks += 1;
             if self.stall_ticks > 150 {
                 let to_center = Vec2::new(-self.puck.pos.x, -self.puck.pos.y).normalized();
-                self.puck.vel.x += to_center.x * 0.50;
-                self.puck.vel.y += to_center.y * 0.50;
+                self.puck.vel.x += to_center.x * 0.45;
+                self.puck.vel.y += to_center.y * 0.45;
                 self.stall_ticks = 0;
             }
         } else {
@@ -693,7 +782,13 @@ impl AirHockeyEnv {
 
         if self.track_fx {
             self.puck_trail.push(self.puck.pos);
-            let max_trail = if self.clash_stack > 0 { 38 } else { 26 };
+            let max_trail = if self.overdrive_armed_by.is_some() {
+                44
+            } else if self.speed_level >= 10 {
+                34
+            } else {
+                24
+            };
             while self.puck_trail.len() > max_trail {
                 self.puck_trail.remove(0);
             }
@@ -710,24 +805,161 @@ impl AirHockeyEnv {
         events
     }
 
-    /// Execute a timed Power Strike / Clash counter, escalating speed & hit-stop frames!
-    fn apply_power_strike(&mut self, hitter: Side, events: &mut StepEvents) {
-        if self.clash_stack > 0 && self.clash_last_hitter == Some(hitter.opponent()) {
-            self.clash_stack = (self.clash_stack + 1).min(MAX_CLASH_STACK);
-        } else {
-            self.clash_stack = 1;
+    fn handle_mallet_contact(&mut self, hitter: Side, events: &mut StepEvents) {
+        let strike_active = match hitter {
+            Side::Left => self.left_strike_window > 0.0,
+            Side::Right => self.right_strike_window > 0.0,
+        };
+
+        // 1. Check incoming Overdrive Breaker (SPD >= 20 enemy click-hit)!
+        let incoming_breaker = self.overdrive_armed_by == Some(hitter.opponent());
+        if incoming_breaker && !strike_active {
+            // FAILED TO PARRY BREAKER -> DISABLE THIS PLAYER FOR 2.6 SECONDS!
+            // Puck passes straight through unhindered (disabled player cannot interact with puck).
+            match hitter {
+                Side::Left => {
+                    self.left_disabled_timer = DISABLE_DURATION;
+                    self.left_strike_window = 0.0;
+                    self.left_recent_hit_timer = 0.0;
+                }
+                Side::Right => {
+                    self.right_disabled_timer = DISABLE_DURATION;
+                    self.right_strike_window = 0.0;
+                    self.right_recent_hit_timer = 0.0;
+                }
+            }
+            self.overdrive_armed_by = None;
+            events.disabled_player = Some(hitter);
+            events.hit_intensity = 1.9;
+
+            if self.track_fx {
+                self.hit_stop_frames = 9;
+                self.screen_shake = 0.032;
+                let pos = match hitter {
+                    Side::Left => self.left.pos,
+                    Side::Right => self.right.pos,
+                };
+                self.banner_timer = 0.90;
+                self.banner_pos = pos;
+                self.banner_kind = BannerKind::Disabled;
+                self.banner_speed_lvl = self.speed_level;
+                self.banner_is_left = hitter == Side::Left;
+                self.spawn_guard_break_fx(pos);
+            }
+            return;
         }
-        self.clash_last_hitter = Some(hitter);
 
-        let target_speed = clash_speed_for_stack(self.clash_stack);
-        self.dynamic_speed_cap = target_speed;
+        // 2. Physical mallet-puck collision resolution
+        let pre_vx = self.puck.vel.x;
+        let mallet = match hitter {
+            Side::Left => self.left,
+            Side::Right => self.right,
+        };
+        let alternated = self.last_speed_touch != Some(hitter);
 
-        // Determine crisp launch direction: use current puck velocity if already heading away
-        // from hitter, otherwise combine mallet-to-puck normal & forward attack vector!
+        // Compute provisional speed level for this touch
+        let next_level = if alternated {
+            self.speed_level + if strike_active { 2 } else { 1 }
+        } else {
+            self.speed_level
+        };
+        let target_speed = speed_for_level(next_level);
+
+        let Some((impact_pos, intensity)) = resolve_mallet_puck(&mallet, &mut self.puck, target_speed)
+        else {
+            return;
+        };
+
+        self.last_touch = Some(hitter);
+        events.hit_intensity = events.hit_intensity.max(intensity);
+
+        if alternated {
+            self.speed_level = next_level;
+            self.last_speed_touch = Some(hitter);
+        }
+
+        if strike_active {
+            // PERFECT CLICK-HIT!
+            match hitter {
+                Side::Left => {
+                    self.left_strike_window = 0.0;
+                    self.left_recent_hit_timer = 0.0;
+                    self.left_recent_hit_alternated = false;
+                }
+                Side::Right => {
+                    self.right_strike_window = 0.0;
+                    self.right_recent_hit_timer = 0.0;
+                    self.right_recent_hit_alternated = false;
+                }
+            }
+            self.finalize_power_strike(hitter, incoming_breaker, events);
+        } else {
+            // Normal alternating touch — crisp speed floor matches earned `speed_level`
+            if self.puck.vel.len() < target_speed * 0.90 {
+                let dir = self.puck.vel.normalized();
+                if dir.len_sq() > 0.1 {
+                    let boost = target_speed * 0.90;
+                    self.puck.vel = Vec2::new(dir.x * boost, dir.y * boost);
+                }
+            }
+            match hitter {
+                Side::Left => {
+                    self.left_recent_hit_timer = STRIKE_GRACE_AFTER_HIT;
+                    self.left_recent_hit_alternated = alternated;
+                }
+                Side::Right => {
+                    self.right_recent_hit_timer = STRIKE_GRACE_AFTER_HIT;
+                    self.right_recent_hit_alternated = alternated;
+                }
+            }
+            if self.track_fx && intensity > 0.08 {
+                self.spawn_impact(impact_pos, intensity, hitter == Side::Left);
+            }
+        }
+
+        match hitter {
+            Side::Left => {
+                events.left_hit_puck = true;
+                if self.puck.vel.x > 0.2 {
+                    events.left_shot_speed = events.left_shot_speed.max(self.puck.vel.x);
+                }
+                if pre_vx < -0.35 && self.puck.vel.x > 0.15 {
+                    events.left_saved = true;
+                }
+            }
+            Side::Right => {
+                events.right_hit_puck = true;
+                if self.puck.vel.x < -0.2 {
+                    events.right_shot_speed = events.right_shot_speed.max(-self.puck.vel.x);
+                }
+                if pre_vx > 0.35 && self.puck.vel.x < -0.15 {
+                    events.right_saved = true;
+                }
+            }
+        }
+    }
+
+    /// Post-contact human grace upgrade: clicking 1-3 frames right after a normal hit
+    /// adds the extra +1 speed-up (for +2 total) and fires the full Power-Strike!
+    fn apply_retroactive_power_strike(
+        &mut self,
+        hitter: Side,
+        add_extra_speed: bool,
+        events: &mut StepEvents,
+    ) {
+        if add_extra_speed {
+            self.speed_level += 1;
+        }
+        self.finalize_power_strike(hitter, false, events);
+    }
+
+    fn finalize_power_strike(&mut self, hitter: Side, was_parry: bool, events: &mut StepEvents) {
+        let target_speed = speed_for_level(self.speed_level);
         let (mallet, forward_x) = match hitter {
             Side::Left => (&self.left, 1.0_f32),
             Side::Right => (&self.right, -1.0_f32),
         };
+
         let mut dir = self.puck.vel;
         if dir.len() < 0.25 || dir.x * forward_x < 0.10 {
             let normal = Vec2::new(
@@ -739,34 +971,55 @@ impl AirHockeyEnv {
                 normal.x * 0.75 + forward_x * 0.55 + mallet.vel.x * 0.25,
                 normal.y * 0.85 + mallet.vel.y * 0.25,
             );
-            // Ensure it drives cleanly forward toward the opponent half
             if dir.x * forward_x < 0.25 {
                 dir.x = forward_x * 0.75;
             }
         }
         let unit = dir.normalized();
-        let launch_speed = self.puck.vel.len().max(target_speed * 0.96).min(target_speed);
-        self.puck.vel = Vec2::new(unit.x * launch_speed, unit.y * launch_speed);
+        self.puck.vel = Vec2::new(unit.x * target_speed, unit.y * target_speed);
+
+        let armed_breaker = self.speed_level >= OVERDRIVE_SPEED_THRESHOLD;
+        if armed_breaker {
+            self.overdrive_armed_by = Some(hitter);
+        } else if self.overdrive_armed_by == Some(hitter.opponent()) {
+            self.overdrive_armed_by = None;
+        }
 
         events.power_strike_by = Some(hitter);
-        events.power_strike_stack = self.clash_stack;
-        events.hit_intensity = (1.15 + 0.22 * self.clash_stack as f32).min(2.2);
+        events.power_strike_parry = was_parry;
+        events.power_strike_armed_breaker = armed_breaker;
+        events.speed_level = self.speed_level;
+        events.hit_intensity = (1.25 + 0.04 * self.speed_level as f32).min(2.4);
 
         if self.track_fx {
-            // Crisp tactile hit-stop impact freeze frames (scales up with Clash stack!)
-            self.hit_stop_frames = (3 + self.clash_stack).min(8);
-            self.screen_shake = (0.016 + 0.005 * self.clash_stack as f32).min(0.036);
-            self.clash_banner_timer = 0.62;
-            self.clash_banner_pos = self.puck.pos;
-            self.clash_banner_stack = self.clash_stack;
-            self.clash_banner_is_left = hitter == Side::Left;
-            self.spawn_power_strike_fx(self.puck.pos, self.clash_stack, hitter == Side::Left);
+            // Longer, heavier hit-stop frames on perfect click-hit!
+            // 7 frames standard, 10-12 frames on Overdrive Breaker / Clash Parry!
+            self.hit_stop_frames = if was_parry {
+                (11 + (self.speed_level.saturating_sub(OVERDRIVE_SPEED_THRESHOLD) / 6)).min(13)
+            } else if armed_breaker {
+                10
+            } else {
+                7
+            };
+            self.screen_shake = if armed_breaker { 0.030 } else { 0.019 };
+            self.banner_timer = 0.72;
+            self.banner_pos = self.puck.pos;
+            self.banner_speed_lvl = self.speed_level;
+            self.banner_is_left = hitter == Side::Left;
+            self.banner_kind = if was_parry {
+                BannerKind::ClashParry
+            } else if armed_breaker {
+                BannerKind::BreakerArmed
+            } else {
+                BannerKind::PowerStrike
+            };
+            self.spawn_power_strike_fx(self.puck.pos, armed_breaker, hitter == Side::Left);
         }
     }
 
     fn update_fx(&mut self, dt: f32) {
-        self.screen_shake = (self.screen_shake - dt * 0.095).max(0.0);
-        self.clash_banner_timer = (self.clash_banner_timer - dt).max(0.0);
+        self.screen_shake = (self.screen_shake - dt * 0.09).max(0.0);
+        self.banner_timer = (self.banner_timer - dt).max(0.0);
 
         let mut i = 0;
         while i < self.sparks.len() {
@@ -805,7 +1058,7 @@ impl AirHockeyEnv {
         self.ripples.push(ImpactRipple {
             pos,
             radius: PUCK_RADIUS,
-            max_radius: 0.09 + 0.10 * clamped,
+            max_radius: 0.09 + 0.11 * clamped,
             life: 0.22,
             max_life: 0.22,
             is_accent,
@@ -825,35 +1078,56 @@ impl AirHockeyEnv {
         }
     }
 
-    fn spawn_power_strike_fx(&mut self, pos: Vec2, stack: u32, is_accent: bool) {
-        // Double sharp geometric shockwave rings (flat, zero glow)
+    fn spawn_power_strike_fx(&mut self, pos: Vec2, is_breaker: bool, is_accent: bool) {
         self.ripples.push(ImpactRipple {
             pos,
             radius: PUCK_RADIUS,
-            max_radius: 0.20 + 0.045 * stack as f32,
-            life: 0.30,
-            max_life: 0.30,
+            max_radius: if is_breaker { 0.34 } else { 0.24 },
+            life: 0.34,
+            max_life: 0.34,
             is_accent: true,
         });
         self.ripples.push(ImpactRipple {
             pos,
-            radius: PUCK_RADIUS * 1.2,
-            max_radius: 0.30 + 0.055 * stack as f32,
-            life: 0.38,
-            max_life: 0.38,
+            radius: PUCK_RADIUS * 1.3,
+            max_radius: if is_breaker { 0.48 } else { 0.34 },
+            life: 0.42,
+            max_life: 0.42,
             is_accent,
         });
-        let count = (12 + stack as usize * 3).min(24);
+        let count = if is_breaker { 24 } else { 15 };
         let base_angle = (self.ticks as f32 * 2.13).rem_euclid(std::f32::consts::TAU);
         for k in 0..count {
             let angle = base_angle + (k as f32 / count as f32) * std::f32::consts::TAU;
-            let speed = 1.1 + 0.28 * stack as f32 + (k % 4) as f32 * 0.26;
+            let speed = if is_breaker { 1.8 } else { 1.25 } + (k % 4) as f32 * 0.32;
             self.sparks.push(Spark {
                 pos,
                 vel: Vec2::new(angle.cos() * speed, angle.sin() * speed),
-                life: 0.24 + 0.06 * (k % 3) as f32,
-                max_life: 0.36,
+                life: 0.26 + 0.07 * (k % 3) as f32,
+                max_life: 0.42,
                 is_accent: k % 2 == 0 || is_accent,
+            });
+        }
+    }
+
+    fn spawn_guard_break_fx(&mut self, pos: Vec2) {
+        self.ripples.push(ImpactRipple {
+            pos,
+            radius: MALLET_RADIUS,
+            max_radius: 0.44,
+            life: 0.45,
+            max_life: 0.45,
+            is_accent: false,
+        });
+        for k in 0..22 {
+            let angle = (k as f32 / 22.0) * std::f32::consts::TAU;
+            let speed = 1.2 + (k % 5) as f32 * 0.38;
+            self.sparks.push(Spark {
+                pos,
+                vel: Vec2::new(angle.cos() * speed, angle.sin() * speed),
+                life: 0.38,
+                max_life: 0.45,
+                is_accent: false,
             });
         }
     }
@@ -862,15 +1136,15 @@ impl AirHockeyEnv {
         self.ripples.push(ImpactRipple {
             pos,
             radius: PUCK_RADIUS,
-            max_radius: 0.36,
-            life: 0.48,
-            max_life: 0.48,
+            max_radius: 0.42,
+            life: 0.50,
+            max_life: 0.50,
             is_accent,
         });
         let dir_x = if pos.x > 0.0 { -1.0 } else { 1.0 };
-        for k in 0..20 {
-            let spread = ((k as f32 / 19.0) - 0.5) * 2.2;
-            let speed = 0.9 + (k % 5) as f32 * 0.35;
+        for k in 0..22 {
+            let spread = ((k as f32 / 21.0) - 0.5) * 2.2;
+            let speed = 1.0 + (k % 5) as f32 * 0.38;
             self.sparks.push(Spark {
                 pos,
                 vel: Vec2::new(dir_x * spread.cos() * speed, spread.sin() * speed),
@@ -941,7 +1215,12 @@ impl AirHockeyEnv {
             pts.push(p);
             remaining -= t_hit;
 
-            if hit_x && p.y.abs() < GOAL_HALF_H - PUCK_RADIUS * 0.4 {
+            let in_goal = p.y.abs() < GOAL_HALF_H - PUCK_RADIUS * 0.4;
+            let hit_open_goal = hit_x
+                && in_goal
+                && ((d.x > 0.0 && !self.is_goal_sealed(Side::Right))
+                    || (d.x < 0.0 && !self.is_goal_sealed(Side::Left)));
+            if hit_open_goal {
                 break;
             }
             if hit_x {
@@ -954,6 +1233,14 @@ impl AirHockeyEnv {
         }
         pts
     }
+}
+
+#[inline]
+fn overlaps(mallet: &Body, puck: &Body) -> bool {
+    let dx = puck.pos.x - mallet.pos.x;
+    let dy = puck.pos.y - mallet.pos.y;
+    let min_dist = mallet.radius + puck.radius;
+    dx * dx + dy * dy < min_dist * min_dist
 }
 
 #[inline]
@@ -1042,8 +1329,8 @@ fn resolve_mallet_puck(mallet: &Body, puck: &mut Body, speed_cap: f32) -> Option
         let ny = dy / dist;
 
         let overlap = min_dist - dist;
-        puck.pos.x += nx * (overlap + 0.0005);
-        puck.pos.y += ny * (overlap + 0.0005);
+        puck.pos.x += nx * (overlap + 0.0006);
+        puck.pos.y += ny * (overlap + 0.0006);
 
         let eff_vel = mallet.vel.clamp_len(MAX_MALLET_SPEED);
         let rvx = puck.vel.x - eff_vel.x;
@@ -1066,7 +1353,7 @@ fn resolve_mallet_puck(mallet: &Body, puck: &mut Body, speed_cap: f32) -> Option
                 mallet.pos.x + nx * mallet.radius,
                 mallet.pos.y + ny * mallet.radius,
             );
-            let intensity = (-vn / 1.85).clamp(0.1, 1.6);
+            let intensity = (-vn / 1.75).clamp(0.12, 1.8);
             return Some((impact_pos, intensity));
         }
     }
@@ -1076,27 +1363,34 @@ fn resolve_mallet_puck(mallet: &Body, puck: &mut Body, speed_cap: f32) -> Option
 enum WallResult {
     None,
     Bounce(Vec2, f32),
+    ShieldBounce(Vec2, f32, Side),
     Goal(Side),
 }
 
 #[inline]
-fn resolve_puck_walls(puck: &mut Body) -> WallResult {
+fn resolve_puck_walls(puck: &mut Body, last_touch: Option<Side>) -> WallResult {
     let r = puck.radius;
     let in_goal_mouth = puck.pos.y.abs() < GOAL_HALF_H - r * 0.35;
 
+    let left_sealed = last_touch == Some(Side::Left);
+    let right_sealed = last_touch == Some(Side::Right);
+
+    // Goal detection only when the target goal is NOT sealed by its owner's last touch!
     if in_goal_mouth {
-        if puck.pos.x > HALF_W + r * 0.55 {
+        if !right_sealed && puck.pos.x > HALF_W + r * 0.55 {
             return WallResult::Goal(Side::Left);
         }
-        if puck.pos.x < -HALF_W - r * 0.55 {
+        if !left_sealed && puck.pos.x < -HALF_W - r * 0.55 {
             return WallResult::Goal(Side::Right);
         }
     }
 
     let mut bounced = false;
+    let mut shield_owner: Option<Side> = None;
     let mut hit_pos = puck.pos;
     let mut hit_speed: f32 = 0.0;
 
+    // Top & bottom walls
     if puck.pos.y + r > HALF_H {
         puck.pos.y = HALF_H - r;
         if puck.vel.y > 0.0 {
@@ -1115,26 +1409,42 @@ fn resolve_puck_walls(puck: &mut Body) -> WallResult {
         }
     }
 
-    if !in_goal_mouth {
+    // End walls & Sealed Own-Goal Shield Walls
+    if !in_goal_mouth || right_sealed {
         if puck.pos.x + r > HALF_W {
             puck.pos.x = HALF_W - r;
             if puck.vel.x > 0.0 {
                 hit_speed = hit_speed.max(puck.vel.x.abs());
                 puck.vel.x = -puck.vel.x * WALL_RESTITUTION;
                 bounced = true;
+                if in_goal_mouth && right_sealed {
+                    shield_owner = Some(Side::Right);
+                }
                 hit_pos = Vec2::new(HALF_W, puck.pos.y);
             }
-        } else if puck.pos.x - r < -HALF_W {
+        }
+    }
+    if !in_goal_mouth || left_sealed {
+        if puck.pos.x - r < -HALF_W {
             puck.pos.x = -HALF_W + r;
             if puck.vel.x < 0.0 {
                 hit_speed = hit_speed.max(puck.vel.x.abs());
                 puck.vel.x = -puck.vel.x * WALL_RESTITUTION;
                 bounced = true;
+                if in_goal_mouth && left_sealed {
+                    shield_owner = Some(Side::Left);
+                }
                 hit_pos = Vec2::new(-HALF_W, puck.pos.y);
             }
         }
-    } else {
-        for post_x in [-HALF_W, HALF_W] {
+    }
+
+    // Goal post collisions on open goals
+    if in_goal_mouth {
+        for (post_x, sealed) in [(-HALF_W, left_sealed), (HALF_W, right_sealed)] {
+            if sealed {
+                continue;
+            }
             for post_y in [-GOAL_HALF_H, GOAL_HALF_H] {
                 let dx = puck.pos.x - post_x;
                 let dy = puck.pos.y - post_y;
@@ -1158,6 +1468,7 @@ fn resolve_puck_walls(puck: &mut Body) -> WallResult {
         }
     }
 
+    // Rounded corners
     let inner_x = HALF_W - CORNER_RADIUS;
     let inner_y = HALF_H - CORNER_RADIUS;
     if puck.pos.x.abs() > inner_x && puck.pos.y.abs() > inner_y {
@@ -1184,14 +1495,17 @@ fn resolve_puck_walls(puck: &mut Body) -> WallResult {
         }
     }
 
-    if bounced {
-        WallResult::Bounce(hit_pos, (hit_speed / 1.85).clamp(0.1, 1.4))
+    if let Some(owner) = shield_owner {
+        WallResult::ShieldBounce(hit_pos, (hit_speed / 1.8).clamp(0.2, 1.5), owner)
+    } else if bounced {
+        WallResult::Bounce(hit_pos, (hit_speed / 1.8).clamp(0.1, 1.4))
     } else {
         WallResult::None
     }
 }
 
-/// Scripted sparring & benchmark AI bot with configurable skill in [0.0, 1.0].
+/// Upgraded Scripted Sparring & Benchmark Bots (Novice, Club, Pro, Apex)
+/// featuring corner-aiming away from opponent, bounce reading, and Breaker parrying!
 #[derive(Clone, Copy, Debug)]
 pub struct ScriptedBot {
     pub skill: f32,
@@ -1205,90 +1519,100 @@ impl ScriptedBot {
     };
     pub const CLUB: Self = Self {
         skill: 0.58,
-        aggression: 0.60,
+        aggression: 0.62,
     };
     pub const PRO: Self = Self {
-        skill: 0.88,
-        aggression: 0.85,
+        skill: 0.85,
+        aggression: 0.84,
+    };
+    pub const APEX: Self = Self {
+        skill: 0.96,
+        aggression: 0.92,
     };
 
-    /// Returns `(desired_velocity, trigger_power_strike)`.
     pub fn decide_cmd(&self, env: &AirHockeyEnv, side: Side) -> (Vec2, bool) {
         let sign = match side {
             Side::Left => 1.0,
             Side::Right => -1.0,
         };
-        let me = match side {
-            Side::Left => env.left,
-            Side::Right => env.right,
+        let (me, opp) = match side {
+            Side::Left => (env.left, env.right),
+            Side::Right => (env.right, env.left),
         };
         let mx = me.pos.x * sign;
         let my = me.pos.y;
+        let oy = opp.pos.y;
         let px = env.puck.pos.x * sign;
         let py = env.puck.pos.y;
         let pvx = env.puck.vel.x * sign;
         let pvy = env.puck.vel.y;
 
-        let max_spd = MAX_MALLET_SPEED * (0.45 + 0.55 * self.skill);
-        let defend_x = -0.78 + 0.10 * self.aggression;
+        let max_spd = MAX_MALLET_SPEED * (0.48 + 0.52 * self.skill);
+        let defend_x = -HALF_W + 0.24 + 0.14 * self.aggression;
+        let incoming_breaker = env.overdrive_armed_by == Some(side.opponent());
 
-        let (tx, ty) = if px < 0.08 {
-            if pvx < -0.45 && px > mx {
-                let t_arr = ((mx - px) / pvx.min(-0.1)).clamp(0.0, 0.55);
+        let (tx, ty) = if px < 0.12 {
+            if pvx < -0.40 && px > mx {
+                let t_arr = ((mx - px) / pvx.min(-0.1)).clamp(0.0, 0.70);
                 let pred_y = reflect_y(py + pvy * t_arr * self.skill);
-                if (px - mx).abs() < 0.28 && self.aggression > 0.45 {
-                    (px + 0.04, pred_y)
+                if (px - mx).abs() < 0.36 && (self.aggression > 0.48 || incoming_breaker) {
+                    (px + 0.05, pred_y)
                 } else {
                     (
-                        defend_x.max(mx - 0.1),
+                        defend_x.max(mx - 0.12),
                         pred_y.clamp(-GOAL_HALF_H * 1.15, GOAL_HALF_H * 1.15),
                     )
                 }
             } else if px < mx - 0.02 {
-                let offset_y = if py >= 0.0 { -0.14 } else { 0.14 };
+                // Wrap behind puck cleanly
+                let offset_y = if py >= 0.0 { -0.15 } else { 0.15 };
                 (
-                    (px - 0.14).max(-HALF_W + MALLET_RADIUS + 0.02),
-                    (py + offset_y).clamp(-HALF_H + 0.08, HALF_H - 0.08),
+                    (px - 0.15).max(-HALF_W + MALLET_RADIUS + 0.02),
+                    (py + offset_y).clamp(-HALF_H + 0.09, HALF_H - 0.09),
                 )
             } else {
-                let aim_y = (py * 0.35).clamp(-GOAL_HALF_H * 0.75, GOAL_HALF_H * 0.75);
+                // Aim away from opponent into the open corner of their goal!
+                let open_corner = if oy > 0.02 {
+                    -GOAL_HALF_H * 0.72
+                } else {
+                    GOAL_HALF_H * 0.72
+                };
+                let aim_y = open_corner * self.skill + py * (1.0 - self.skill) * 0.35;
                 let gx = HALF_W - px;
                 let gy = aim_y - py;
                 let glen = (gx * gx + gy * gy).sqrt().max(0.01);
-                let approach_dist = 0.06 * (1.0 - self.aggression * 0.5);
-                let strike_x = px - (gx / glen) * approach_dist + 0.05;
-                let strike_y = py - (gy / glen) * approach_dist;
-                (strike_x.min(-MALLET_RADIUS), strike_y)
+                let approach = 0.055 * (1.0 - self.aggression * 0.45);
+                ((px - (gx / glen) * approach + 0.06).min(-MALLET_RADIUS), py - (gy / glen) * approach)
             }
         } else {
-            let pred_y = reflect_y(py + pvy * 0.20 * self.skill);
+            let pred_y = reflect_y(py + pvy * 0.25 * self.skill);
             (
                 defend_x,
-                (pred_y * (0.45 + 0.30 * self.skill))
+                (pred_y * (0.45 + 0.32 * self.skill))
                     .clamp(-GOAL_HALF_H * 0.95, GOAL_HALF_H * 0.95),
             )
         };
 
-        let gain = 7.0 + 7.0 * self.skill;
-        let vx = (tx - mx) * gain;
-        let vy = (ty - my) * gain;
-        let local_vel = Vec2::new(vx, vy).clamp_len(max_spd);
+        let gain = 7.5 + 8.5 * self.skill;
+        let local_vel = Vec2::new((tx - mx) * gain, (ty - my) * gain).clamp_len(max_spd);
 
-        // Higher-skill scripted bots time Power-Strikes when puck is right in front of them
-        let dist_to_puck = ((px - mx).powi(2) + (py - my).powi(2)).sqrt();
-        let strike = self.skill >= 0.55
-            && px > mx - 0.02
-            && dist_to_puck < MALLET_RADIUS + PUCK_RADIUS + 0.075
-            && (env.clash_stack > 0 || self.skill >= 0.78);
+        // Precise click-hit timing based on closing distance & incoming Breaker threat
+        let dist = ((px - mx).powi(2) + (py - my).powi(2)).sqrt();
+        let near_contact = dist < MALLET_RADIUS + PUCK_RADIUS + 0.11;
+        let strike = near_contact
+            && px > mx - 0.03
+            && ((incoming_breaker && self.skill >= 0.55)
+                || (self.skill >= 0.72 && env.speed_level >= 8)
+                || self.skill >= 0.90);
 
         (Vec2::new(local_vel.x * sign, local_vel.y), strike)
     }
 }
 
 #[inline]
-fn reflect_y(mut y: f32) -> f32 {
+pub fn reflect_y(mut y: f32) -> f32 {
     let lim = HALF_H - PUCK_RADIUS;
-    for _ in 0..2 {
+    for _ in 0..3 {
         if y > lim {
             y = 2.0 * lim - y;
         } else if y < -lim {
@@ -1303,56 +1627,85 @@ mod tests {
     use super::*;
 
     #[test]
-    fn human_paddle_tracks_fast_while_impact_velocity_is_capped() {
+    fn alternating_touches_speed_up_and_walls_do_not_reset() {
         let mut env = AirHockeyEnv::new(false);
-        env.left.pos = Vec2::new(-0.80, -0.35);
-        env.puck.pos = Vec2::new(-0.55, 0.0);
-        env.puck.vel = Vec2::ZERO;
+        env.left.pos = Vec2::new(-0.35, 0.0);
+        env.puck.pos = Vec2::new(-0.23, 0.0);
+        env.puck.vel = Vec2::new(-0.8, 0.0);
 
-        env.step_human_left(Vec2::new(-0.30, 0.25), false, Vec2::ZERO, false, FIXED_DT);
+        // Left normal touch -> SPD 1
+        let ev1 = env.step(Vec2::new(1.0, 0.0), false, Vec2::ZERO, false, FIXED_DT, false);
+        assert!(ev1.left_hit_puck);
+        assert_eq!(env.speed_level, 1);
 
-        let moved = ((env.left.pos.x + 0.80).powi(2) + (env.left.pos.y + 0.35).powi(2)).sqrt();
-        assert!(moved > MAX_MALLET_SPEED * FIXED_DT * 3.0);
-        assert!(env.left.vel.len() <= MAX_MALLET_SPEED + 1e-3);
+        // Left touches again without Right touching -> stays SPD 1!
+        env.puck.pos = Vec2::new(env.left.pos.x + 0.10, 0.0);
+        env.puck.vel = Vec2::new(-0.8, 0.0);
+        env.step(Vec2::new(0.8, 0.0), false, Vec2::ZERO, false, FIXED_DT, false);
+        assert_eq!(env.speed_level, 1);
+
+        // Wall bounce does NOT reset SPD 1!
+        env.puck.pos = Vec2::new(0.0, HALF_H - PUCK_RADIUS - 0.004);
+        env.puck.vel = Vec2::new(1.0, 1.5);
+        let ev_wall = env.step(Vec2::ZERO, false, Vec2::ZERO, false, FIXED_DT, false);
+        assert!(ev_wall.wall_hit);
+        assert_eq!(env.speed_level, 1);
+
+        // Right click-hits -> doubles speedup (+2) -> SPD 3!
+        env.right.pos = Vec2::new(0.35, 0.0);
+        env.puck.pos = Vec2::new(0.24, 0.0);
+        env.puck.vel = Vec2::new(1.4, 0.0);
+        let ev_r = env.step(Vec2::ZERO, false, Vec2::new(-1.0, 0.0), true, FIXED_DT, false);
+        assert_eq!(ev_r.power_strike_by, Some(Side::Right));
+        assert_eq!(env.speed_level, 3);
     }
 
     #[test]
-    fn power_strike_stacks_between_players_and_resets_on_wall() {
+    fn overdrive_breaker_disables_unparried_enemy_and_phases_puck() {
         let mut env = AirHockeyEnv::new(true);
-        env.left.pos = Vec2::new(-0.30, 0.0);
-        env.puck.pos = Vec2::new(-0.18, 0.0);
-        env.puck.vel = Vec2::new(-1.0, 0.0);
+        env.speed_level = 20;
+        env.last_speed_touch = Some(Side::Right);
+        env.left.pos = Vec2::new(-0.35, 0.0);
+        env.puck.pos = Vec2::new(-0.24, 0.0);
+        env.puck.vel = Vec2::new(-1.2, 0.0);
 
-        // Left clicks right before contact -> Stack 1 + Hit-stop frames!
+        // Left lands Click-Hit at SPD 20 -> SPD 22 + arms Breaker + longer hit-stop!
         let ev1 = env.step(Vec2::new(1.2, 0.0), true, Vec2::ZERO, false, FIXED_DT, false);
         assert_eq!(ev1.power_strike_by, Some(Side::Left));
-        assert_eq!(ev1.power_strike_stack, 1);
-        assert!(env.hit_stop_frames >= 3);
-        let spd1 = env.puck.vel.len();
-        assert!(spd1 > BASE_MAX_PUCK_SPEED * 1.25);
+        assert!(ev1.power_strike_armed_breaker);
+        assert_eq!(env.speed_level, 22);
+        assert_eq!(env.overdrive_armed_by, Some(Side::Left));
+        assert!(env.hit_stop_frames >= 9);
 
-        // Drain hit-stop frames
+        // Drain hit-stop and send Breaker straight into Right WITHOUT Right clicking -> DISABLED!
         env.hit_stop_frames = 0;
+        env.right.pos = Vec2::new(0.45, 0.0);
+        env.puck.pos = Vec2::new(0.33, 0.0);
+        let pre_vx = env.puck.vel.x;
+        let ev2 = env.step(Vec2::ZERO, false, Vec2::ZERO, false, FIXED_DT, false);
+        assert_eq!(ev2.disabled_player, Some(Side::Right));
+        assert!(env.is_disabled(Side::Right));
+        // Puck did NOT bounce backward off disabled Right!
+        assert!(env.puck.vel.x > pre_vx * 0.85);
+    }
 
-        // Right intercepts mid-air BEFORE any wall bounce and triggers Power-Strike -> Stack 2!
-        env.right.pos = Vec2::new(0.28, 0.0);
-        env.puck.pos = Vec2::new(0.16, 0.0);
-        env.puck.vel = Vec2::new(spd1, 0.0);
-        let ev2 = env.step(Vec2::ZERO, false, Vec2::new(-1.2, 0.0), true, FIXED_DT, false);
-        assert_eq!(ev2.power_strike_by, Some(Side::Right));
-        assert_eq!(ev2.power_strike_stack, 2);
-        let spd2 = env.puck.vel.len();
-        assert!(
-            spd2 > spd1 + 0.35,
-            "Stack 2 ({spd2}) should significantly exceed Stack 1 ({spd1})"
-        );
+    #[test]
+    fn own_goal_acts_as_wall_when_owner_last_touched() {
+        let mut env = AirHockeyEnv::new(false);
+        env.last_touch = Some(Side::Left);
+        env.puck.pos = Vec2::new(-HALF_W + PUCK_RADIUS + 0.005, 0.0);
+        env.puck.vel = Vec2::new(-2.0, 0.0);
 
-        // Now send puck into top wall -> Clash stack resets to 0!
-        env.hit_stop_frames = 0;
-        env.puck.pos = Vec2::new(0.0, HALF_H - PUCK_RADIUS - 0.005);
-        env.puck.vel = Vec2::new(-1.0, 2.5);
-        let ev3 = env.step(Vec2::ZERO, false, Vec2::ZERO, false, FIXED_DT, false);
-        assert!(ev3.wall_hit);
-        assert_eq!(env.clash_stack, 0);
+        let ev = env.step(Vec2::ZERO, false, Vec2::ZERO, false, FIXED_DT, false);
+        assert_eq!(ev.scored_by, None);
+        assert_eq!(ev.shield_bounce_by, Some(Side::Left));
+        assert!(env.puck.vel.x > 0.5, "Puck should bounce off sealed own-goal wall");
+
+        // When Right last touched it, Left's goal IS open and Right scores!
+        env.last_touch = Some(Side::Right);
+        env.puck.pos = Vec2::new(-HALF_W - PUCK_RADIUS * 0.4, 0.0);
+        env.puck.vel = Vec2::new(-2.0, 0.0);
+        let ev_goal = env.step(Vec2::ZERO, false, Vec2::ZERO, false, FIXED_DT, true);
+        assert_eq!(ev_goal.scored_by, Some(Side::Right));
     }
 }

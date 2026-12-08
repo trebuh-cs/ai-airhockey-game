@@ -237,7 +237,7 @@ pub fn show_train_view(
                             for preset in [
                                 TrainingSpeedPreset::Rapid,
                                 TrainingSpeedPreset::Balanced,
-                                TrainingSpeedPreset::Precision,
+                                TrainingSpeedPreset::ProDeep,
                             ] {
                                 if theme::flat_button(
                                     ui,

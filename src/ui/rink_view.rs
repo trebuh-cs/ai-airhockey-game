@@ -2,8 +2,9 @@ use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Sense, St
 
 use crate::nn::{ForwardTrace, NeuralNet};
 use crate::physics::{
-    AirHockeyEnv, Side, Vec2, BASE_MAX_PUCK_SPEED, CORNER_RADIUS, GOAL_DEPTH, GOAL_HALF_H, HALF_H,
-    HALF_W, HEATMAP_COLS, HEATMAP_ROWS, MALLET_RADIUS, PUCK_RADIUS, STRIKE_WINDOW,
+    AirHockeyEnv, BannerKind, Side, Vec2, BASE_PUCK_SPEED, CORNER_RADIUS, DISABLE_DURATION,
+    GOAL_DEPTH, GOAL_HALF_H, HALF_H, HALF_W, HEATMAP_COLS, HEATMAP_ROWS, MALLET_RADIUS,
+    OVERDRIVE_SPEED_THRESHOLD, PUCK_RADIUS, STRIKE_WINDOW,
 };
 use crate::theme;
 
@@ -227,14 +228,25 @@ pub fn draw_rink(
         Stroke::new(if compact_mode { 1.5 } else { 2.0 }, theme::NEON_GREEN),
         egui::StrokeKind::Inside,
     );
-    // Cover inner border over goal mouth so opening looks cleanly recessed
-    painter.line_segment(
-        [
-            Pos2::new(xf.table_rect.min.x + 1.0, xf.center.y - goal_h_px * 0.5 + 2.0),
-            Pos2::new(xf.table_rect.min.x + 1.0, xf.center.y + goal_h_px * 0.5 - 2.0),
-        ],
-        Stroke::new(3.0, theme::BG_RINK),
-    );
+    // Cover inner border over goal mouth (or draw crisp Own-Goal Shield Wall when sealed!)
+    if env.is_goal_sealed(Side::Left) {
+        draw_goal_shield(
+            &painter,
+            xf.table_rect.min.x,
+            xf.center.y - goal_h_px * 0.5,
+            xf.center.y + goal_h_px * 0.5,
+            theme::NEON_GREEN,
+            compact_mode,
+        );
+    } else {
+        painter.line_segment(
+            [
+                Pos2::new(xf.table_rect.min.x + 1.0, xf.center.y - goal_h_px * 0.5 + 2.0),
+                Pos2::new(xf.table_rect.min.x + 1.0, xf.center.y + goal_h_px * 0.5 - 2.0),
+            ],
+            Stroke::new(3.0, theme::BG_RINK),
+        );
+    }
 
     let right_goal = Rect::from_min_size(
         Pos2::new(xf.table_rect.max.x - 2.0, xf.center.y - goal_h_px * 0.5),
@@ -247,13 +259,24 @@ pub fn draw_rink(
         Stroke::new(if compact_mode { 1.5 } else { 2.0 }, theme::RIVAL_WHITE),
         egui::StrokeKind::Inside,
     );
-    painter.line_segment(
-        [
-            Pos2::new(xf.table_rect.max.x - 1.0, xf.center.y - goal_h_px * 0.5 + 2.0),
-            Pos2::new(xf.table_rect.max.x - 1.0, xf.center.y + goal_h_px * 0.5 - 2.0),
-        ],
-        Stroke::new(3.0, theme::BG_RINK),
-    );
+    if env.is_goal_sealed(Side::Right) {
+        draw_goal_shield(
+            &painter,
+            xf.table_rect.max.x,
+            xf.center.y - goal_h_px * 0.5,
+            xf.center.y + goal_h_px * 0.5,
+            theme::RIVAL_WHITE,
+            compact_mode,
+        );
+    } else {
+        painter.line_segment(
+            [
+                Pos2::new(xf.table_rect.max.x - 1.0, xf.center.y - goal_h_px * 0.5 + 2.0),
+                Pos2::new(xf.table_rect.max.x - 1.0, xf.center.y + goal_h_px * 0.5 - 2.0),
+            ],
+            Stroke::new(3.0, theme::BG_RINK),
+        );
+    }
 
     // 8. Optional Predicted Bank-Shot Trajectory Raycast (crisp dashed line)
     if opts.show_trajectory && !compact_mode {
@@ -352,42 +375,62 @@ pub fn draw_rink(
         );
     }
 
-    // 12. Mallets (Precision matte-machined discs + crisp timing-window ring, NO GLOW)
+    // 12. Mallets (Precision matte-machined discs + timing ring + Disabled broken state, NO GLOW)
     let left_pos = xf.to_screen(env.left.pos);
     let right_pos = xf.to_screen(env.right.pos);
     let mallet_r = MALLET_RADIUS * xf.scale;
 
-    if !compact_mode && env.left_strike_window > 0.0 {
+    if !compact_mode && env.left_strike_window > 0.0 && !env.is_disabled(Side::Left) {
         let frac = (env.left_strike_window / STRIKE_WINDOW).clamp(0.0, 1.0);
         painter.circle_stroke(
             left_pos,
             mallet_r * (1.05 + 0.55 * frac),
-            Stroke::new(1.6, theme::NEON_GREEN),
+            Stroke::new(1.8, theme::NEON_GREEN),
         );
     }
-    if !compact_mode && env.right_strike_window > 0.0 {
+    if !compact_mode && env.right_strike_window > 0.0 && !env.is_disabled(Side::Right) {
         let frac = (env.right_strike_window / STRIKE_WINDOW).clamp(0.0, 1.0);
         painter.circle_stroke(
             right_pos,
             mallet_r * (1.05 + 0.55 * frac),
-            Stroke::new(1.6, theme::RIVAL_WHITE),
+            Stroke::new(1.8, theme::RIVAL_WHITE),
         );
     }
 
-    draw_mallet(&painter, left_pos, mallet_r, theme::NEON_GREEN, compact_mode);
-    draw_mallet(&painter, right_pos, mallet_r, theme::RIVAL_WHITE, compact_mode);
+    if env.is_disabled(Side::Left) {
+        draw_disabled_mallet(
+            &painter,
+            left_pos,
+            mallet_r,
+            env.left_disabled_timer,
+            compact_mode,
+        );
+    } else {
+        draw_mallet(&painter, left_pos, mallet_r, theme::NEON_GREEN, compact_mode);
+    }
+    if env.is_disabled(Side::Right) {
+        draw_disabled_mallet(
+            &painter,
+            right_pos,
+            mallet_r,
+            env.right_disabled_timer,
+            compact_mode,
+        );
+    } else {
+        draw_mallet(&painter, right_pos, mallet_r, theme::RIVAL_WHITE, compact_mode);
+    }
 
-    // 13. Puck (High-contrast machined flat disc; turns crisp solid Neon Green on Power-Strike / Clash!)
+    // 13. Puck (High-contrast machined flat disc; crisp Neon Green at high speed / Breaker!)
     let mut puck_center = xf.to_screen(env.puck.pos);
     if !compact_mode && env.hit_stop_frames > 0 {
-        // Tactile hit-stop micro-vibration during impact freeze frames
-        let j = if env.hit_stop_frames % 2 == 0 { 3.0 } else { -3.0 };
+        let j = if env.hit_stop_frames % 2 == 0 { 3.5 } else { -3.5 };
         puck_center.x += j;
-        puck_center.y -= j * 0.6;
+        puck_center.y -= j * 0.65;
     }
     let puck_r = PUCK_RADIUS * xf.scale;
-    let speed_norm = (env.puck.vel.len() / BASE_MAX_PUCK_SPEED).clamp(0.0, 2.5);
-    let puck_fill = if env.clash_stack > 0 || speed_norm > 0.85 {
+    let is_breaker = env.overdrive_armed_by.is_some();
+    let is_fast = env.speed_level >= 10;
+    let puck_fill = if is_breaker || is_fast {
         theme::NEON_GREEN
     } else {
         theme::RIVAL_WHITE
@@ -404,40 +447,50 @@ pub fn draw_rink(
             puck_r * 0.56,
             Stroke::new(1.0, Color32::from_rgb(35, 40, 44)),
         );
-        // Crisp geometric Clash ring around overdriven puck (zero glow)
-        if env.clash_stack > 0 {
-            painter.circle_stroke(
-                puck_center,
-                puck_r * (1.30 + 0.08 * env.clash_stack as f32),
-                Stroke::new(1.5, theme::NEON_GREEN),
-            );
+        // Unmistakable flat geometric Breaker indicator ring + diamond ticks (ZERO GLOW!)
+        if is_breaker {
+            let ring_r = puck_r * 1.48;
+            painter.circle_stroke(puck_center, ring_r, Stroke::new(1.8, theme::AMBER));
+            painter.circle_stroke(puck_center, ring_r + 3.5, Stroke::new(1.2, theme::NEON_GREEN));
+        } else if env.speed_level >= OVERDRIVE_SPEED_THRESHOLD {
+            painter.circle_stroke(puck_center, puck_r * 1.32, Stroke::new(1.4, theme::NEON_GREEN));
         }
     }
 
-    // 13b. Crisp flat Clash / Power-Strike Callout Pill (zero glow)
-    if !compact_mode && env.clash_banner_timer > 0.0 && env.clash_banner_stack > 0 {
-        let label = if env.clash_banner_stack == 1 {
-            "POWER STRIKE".to_string()
-        } else {
-            format!("CLASH ×{}", env.clash_banner_stack)
+    // 13b. Crisp flat Callout Banner (SMASH / BREAKER / CLASH PARRY / GUARD BROKEN — ZERO GLOW)
+    if !compact_mode && env.banner_timer > 0.0 {
+        let (label, accent) = match env.banner_kind {
+            BannerKind::PowerStrike => (
+                format!("SMASH · SPD {}", env.banner_speed_lvl),
+                if env.banner_is_left {
+                    theme::NEON_GREEN
+                } else {
+                    theme::RIVAL_WHITE
+                },
+            ),
+            BannerKind::BreakerArmed => (
+                format!("BREAKER · SPD {}!", env.banner_speed_lvl),
+                theme::AMBER,
+            ),
+            BannerKind::ClashParry => (
+                format!("PARRY! · SPD {}", env.banner_speed_lvl),
+                theme::NEON_GREEN,
+            ),
+            BannerKind::Disabled => ("GUARD BROKEN!".to_string(), theme::NEGATIVE_RED),
         };
-        let accent = if env.clash_banner_stack >= 2 || env.clash_banner_is_left {
-            theme::NEON_GREEN
-        } else {
-            theme::RIVAL_WHITE
-        };
-        let lift = (1.0 - (env.clash_banner_timer / 0.62)).clamp(0.0, 1.0) * 18.0;
-        let anchor = xf.to_screen(env.clash_banner_pos);
+        let lift = (1.0 - (env.banner_timer / 0.85)).clamp(0.0, 1.0) * 20.0;
+        let anchor = xf.to_screen(env.banner_pos);
         let pill_center = Pos2::new(
-            anchor.x.clamp(xf.table_rect.min.x + 70.0, xf.table_rect.max.x - 70.0),
-            (anchor.y - 36.0 - lift).clamp(xf.table_rect.min.y + 20.0, xf.table_rect.max.y - 20.0),
+            anchor.x.clamp(xf.table_rect.min.x + 82.0, xf.table_rect.max.x - 82.0),
+            (anchor.y - 38.0 - lift)
+                .clamp(xf.table_rect.min.y + 22.0, xf.table_rect.max.y - 22.0),
         );
-        let pill = Rect::from_center_size(pill_center, EguiVec2::new(112.0, 22.0));
+        let pill = Rect::from_center_size(pill_center, EguiVec2::new(136.0, 24.0));
         painter.rect_filled(pill, CornerRadius::same(2), theme::BG_VOID);
         painter.rect_stroke(
             pill,
             CornerRadius::same(2),
-            Stroke::new(1.4, accent),
+            Stroke::new(1.5, accent),
             egui::StrokeKind::Inside,
         );
         painter.text(
@@ -527,6 +580,55 @@ pub fn draw_rink(
         center: xf.center,
         scale: xf.scale,
         interact_rect: response.rect,
+    }
+}
+
+fn draw_goal_shield(painter: &Painter, x: f32, y_top: f32, y_bot: f32, accent: Color32, compact: bool) {
+    let w = if compact { 2.5 } else { 4.0 };
+    painter.line_segment([Pos2::new(x, y_top), Pos2::new(x, y_bot)], Stroke::new(w, accent));
+    if !compact {
+        let ticks = 8;
+        for i in 1..ticks {
+            let y = y_top + (i as f32 / ticks as f32) * (y_bot - y_top);
+            painter.line_segment(
+                [Pos2::new(x - 4.0, y - 3.0), Pos2::new(x + 4.0, y + 3.0)],
+                Stroke::new(1.2, theme::BG_VOID),
+            );
+        }
+    }
+}
+
+fn draw_disabled_mallet(painter: &Painter, center: Pos2, r: f32, remaining: f32, compact: bool) {
+    // Stark ghosted/broken matte outline (puck passes right through!)
+    painter.circle_filled(center, r, Color32::from_rgba_unmultiplied(32, 14, 16, 140));
+    painter.circle_stroke(
+        center,
+        r,
+        Stroke::new(if compact { 1.4 } else { 2.0 }, theme::NEGATIVE_RED),
+    );
+    if !compact {
+        // Broken X inside paddle
+        let d = r * 0.42;
+        painter.line_segment(
+            [Pos2::new(center.x - d, center.y - d), Pos2::new(center.x + d, center.y + d)],
+            Stroke::new(1.6, theme::NEGATIVE_RED),
+        );
+        painter.line_segment(
+            [Pos2::new(center.x + d, center.y - d), Pos2::new(center.x - d, center.y + d)],
+            Stroke::new(1.6, theme::NEGATIVE_RED),
+        );
+        // Remaining disable countdown arc
+        let frac = (remaining / DISABLE_DURATION).clamp(0.0, 1.0);
+        let start = -std::f32::consts::FRAC_PI_2;
+        let end = start + std::f32::consts::TAU * frac;
+        draw_semicircle(painter, center, r + 5.5, start, end, Stroke::new(2.0, theme::NEGATIVE_RED));
+        painter.text(
+            Pos2::new(center.x, center.y - r - 12.0),
+            Align2::CENTER_BOTTOM,
+            format!("OFF {:.1}s", remaining),
+            FontId::monospace(9.5),
+            theme::NEGATIVE_RED,
+        );
     }
 }
 
@@ -690,7 +792,7 @@ fn draw_mini_brain_hud(painter: &Painter, rect: Rect, net: &NeuralNet, trace: &F
     }
 }
 
-/// Helper to read normalized speed readout for HUD (can exceed 100% during stacked Clashes!).
+/// Helper to read normalized speed readout for HUD (scales past 100% as rally speeds up!).
 pub fn puck_speed_pct(env: &AirHockeyEnv) -> f32 {
-    (env.puck.vel.len() / BASE_MAX_PUCK_SPEED).clamp(0.0, 3.0)
+    (env.puck.vel.len() / BASE_PUCK_SPEED).clamp(0.0, 4.5)
 }

@@ -120,48 +120,110 @@ impl SoundEngine {
         self.play_samples(out, 0.55);
     }
 
-    /// Explosive kinetic Power-Strike / Clash impact!
-    /// Escalates musically in pitch, harmonics, and sub-bass punch with each consecutive `stack`!
-    pub fn play_power_strike(&self, stack: u32) {
-        let lvl = stack.clamp(1, 6);
-        let dur_s = 0.22 + (lvl as f32 * 0.028);
+    /// Distinct crisp barrier ping when puck bounces off a player's sealed own-goal wall.
+    pub fn play_shield_bounce(&self, intensity: f32) {
+        let intens = intensity.clamp(0.25, 1.5);
+        let dur_s = 0.11;
         let n = (SAMPLE_RATE as f32 * dur_s) as usize;
         let mut out = Vec::with_capacity(n);
 
-        // Rising pentatonic pitch scale per Clash stack (creates huge rally hype!)
-        let semitones: [f32; 6] = [0.0, 2.0, 4.0, 7.0, 9.0, 12.0];
-        let pitch_mult = 2.0_f32.powf(semitones[(lvl - 1) as usize] / 12.0);
-        let ring_f = 520.0 * pitch_mult;
-        let ring_f2 = ring_f * 1.5;
+        for i in 0..n {
+            let t = i as f32 / SAMPLE_RATE as f32;
+            let env_low = (-t * 40.0).exp();
+            let env_hi = (-t * 28.0).exp();
+            let s = (TAU * 310.0 * t).sin() * env_low * 0.42
+                + (TAU * 620.0 * t).sin() * env_hi * 0.28
+                + (TAU * 930.0 * t).sin() * (-t * 75.0).exp() * 0.18;
+            out.push((s * (0.55 + 0.40 * intens)).tanh() * 0.72);
+        }
+        self.play_samples(out, 0.80);
+    }
 
-        let mut phase_sub = 0.0_f32;
-        let mut noise_state: u32 = 0xDEAD_BEEF ^ (lvl * 7919);
+    /// Dramatic metallic shatter + power-down sweep when an unparried SPD 20+ Breaker disables a player!
+    pub fn play_guard_break(&self) {
+        let dur_s = 0.40;
+        let n = (SAMPLE_RATE as f32 * dur_s) as usize;
+        let mut out = Vec::with_capacity(n);
+
+        let mut phase_down = 0.0_f32;
+        let mut noise_state: u32 = 0xCAFE_BABE;
 
         for i in 0..n {
             let t = i as f32 / SAMPLE_RATE as f32;
 
-            // 1. Deep sub-bass kinetic thump sweeping 210 Hz -> 48 Hz
-            let f_sub = 48.0 + 165.0 * (-t * 28.0).exp();
-            phase_sub += TAU * f_sub / SAMPLE_RATE as f32;
-            let env_sub = (-t * 14.0).exp();
-            let sub = phase_sub.sin() * env_sub * 0.72;
-
-            // 2. Crisp kinetic crack burst (first 14ms)
+            // Shatter noise burst (first 60ms)
             noise_state = noise_state.wrapping_mul(1664525).wrapping_add(1013904223);
             let white = ((noise_state >> 9) as f32 / ((1u32 << 23) as f32)) * 2.0 - 1.0;
-            let env_crack = (-t * 170.0).exp();
-            let crack = white * env_crack * 0.55;
+            let shatter = white * (-t * 48.0).exp() * 0.65;
 
-            // 3. Rising crystalline/metallic clash harmonic
-            let env_ring = (-t * (11.5 - lvl as f32 * 0.7).max(6.5)).exp();
-            let ring = ((TAU * ring_f * t).sin() * 0.42
-                + (TAU * ring_f2 * t).sin() * 0.24
-                + (TAU * ring_f * 2.0 * t).sin() * 0.14 * (-t * 26.0).exp())
+            // Metallic glass-shatter dissonant pings
+            let ping = ((TAU * 1380.0 * t).sin() * 0.22
+                + (TAU * 1940.0 * t).sin() * 0.18
+                + (TAU * 2610.0 * t).sin() * 0.14)
+                * (-t * 24.0).exp();
+
+            // Heavy downward power-off sweep (460 Hz -> 42 Hz)
+            let f_down = 42.0 + 420.0 * (-t * 9.5).exp();
+            phase_down += TAU * f_down / SAMPLE_RATE as f32;
+            let power_down = phase_down.sin() * (-t * 6.5).exp() * 0.70;
+
+            out.push(((shatter + ping + power_down) * 1.25).tanh() * 0.92);
+        }
+        self.play_samples(out, 1.05);
+    }
+
+    /// Explosive kinetic Power-Strike / Overdrive Breaker / Clash Parry impact!
+    /// Escalates musically in pitch, harmonics, and sub-bass punch with `speed_level`.
+    pub fn play_power_strike(&self, speed_level: u32, is_breaker: bool, is_parry: bool) {
+        let tier = (speed_level / 4).min(7);
+        let dur_s = if is_parry {
+            0.34
+        } else if is_breaker {
+            0.30
+        } else {
+            0.22 + tier as f32 * 0.015
+        };
+        let n = (SAMPLE_RATE as f32 * dur_s) as usize;
+        let mut out = Vec::with_capacity(n);
+
+        // Rising pentatonic scale across speed tiers
+        let semitones: [f32; 8] = [0.0, 2.0, 4.0, 7.0, 9.0, 12.0, 14.0, 16.0];
+        let pitch_mult = 2.0_f32.powf(semitones[tier as usize] / 12.0);
+        let ring_f = 480.0 * pitch_mult;
+        let ring_f2 = ring_f * if is_parry { 1.5 } else { 1.25 };
+
+        let mut phase_sub = 0.0_f32;
+        let mut noise_state: u32 = 0xDEAD_BEEF ^ (speed_level.wrapping_mul(7919));
+
+        for i in 0..n {
+            let t = i as f32 / SAMPLE_RATE as f32;
+
+            // 1. Deep sub-bass kinetic thump
+            let f_sub = 44.0 + (if is_breaker { 210.0 } else { 165.0 }) * (-t * 24.0).exp();
+            phase_sub += TAU * f_sub / SAMPLE_RATE as f32;
+            let env_sub = (-t * (if is_breaker { 10.5 } else { 14.0 })).exp();
+            let sub = phase_sub.sin() * env_sub * if is_breaker { 0.85 } else { 0.72 };
+
+            // 2. Crisp kinetic crack burst
+            noise_state = noise_state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let white = ((noise_state >> 9) as f32 / ((1u32 << 23) as f32)) * 2.0 - 1.0;
+            let env_crack = (-t * 150.0).exp();
+            let crack = white * env_crack * if is_breaker { 0.65 } else { 0.52 };
+
+            // 3. Rising crystalline/metallic harmonic chime
+            let env_ring = (-t * (if is_parry { 7.2 } else { 10.5 })).exp();
+            let mut ring = ((TAU * ring_f * t).sin() * 0.42
+                + (TAU * ring_f2 * t).sin() * 0.26
+                + (TAU * ring_f * 2.0 * t).sin() * 0.16 * (-t * 22.0).exp())
                 * env_ring;
 
-            let raw = (sub + crack + ring) * (0.95 + 0.08 * lvl as f32);
-            // Clean soft-clip saturation for punch without digital harshness
-            out.push((raw * 1.25).tanh() * 0.90);
+            if is_parry {
+                // Extra crisp octave-up parry shimmer!
+                ring += (TAU * ring_f * 2.5 * t).sin() * (-t * 12.0).exp() * 0.22;
+            }
+
+            let raw = (sub + crack + ring) * (0.95 + if is_breaker { 0.22 } else { 0.0 });
+            out.push((raw * 1.25).tanh() * 0.92);
         }
         self.play_samples(out, 1.0);
     }

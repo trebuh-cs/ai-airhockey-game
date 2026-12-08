@@ -11,7 +11,9 @@ use rand::SeedableRng;
 
 use crate::audio::SoundEngine;
 use crate::nn::{BrainFile, INPUT_SIZE};
-use crate::physics::{AirHockeyEnv, Side, StepEvents, Vec2 as SimVec2, FIXED_DT};
+use crate::physics::{
+    AirHockeyEnv, Side, StepEvents, Vec2 as SimVec2, FIXED_DT, OVERDRIVE_SPEED_THRESHOLD,
+};
 use crate::storage;
 use crate::theme;
 use crate::trainer::{TrainerConfig, TrainerHandle};
@@ -45,21 +47,21 @@ enum ArchPreset {
 impl ArchPreset {
     fn hidden_layers(self) -> &'static [usize] {
         match self {
-            ArchPreset::Compact => &[12, 8],
-            ArchPreset::Standard => &[16, 12],
-            ArchPreset::Deep3L => &[24, 16, 12],
+            ArchPreset::Compact => &[16, 12],
+            ArchPreset::Standard => &[24, 16],
+            ArchPreset::Deep3L => &[24, 20, 12],
             ArchPreset::Ultra3L => &[32, 24, 16],
-            ArchPreset::Apex3L => &[48, 32, 16],
+            ArchPreset::Apex3L => &[48, 32, 20],
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            ArchPreset::Compact => "12×8 COMPACT",
-            ArchPreset::Standard => "16×12 STD",
-            ArchPreset::Deep3L => "24×16×12 DEEP",
+            ArchPreset::Compact => "16×12 COMPACT",
+            ArchPreset::Standard => "24×16 STD",
+            ArchPreset::Deep3L => "24×20×12 DEEP",
             ArchPreset::Ultra3L => "32×24×16 ULTRA",
-            ArchPreset::Apex3L => "48×32×16 APEX",
+            ArchPreset::Apex3L => "48×32×20 TITAN",
         }
     }
 }
@@ -394,12 +396,22 @@ impl AirHockeyApp {
             self.sound.play_goal(scorer == Side::Left);
             return;
         }
+        if ev.disabled_player.is_some() {
+            self.sound.play_guard_break();
+            return;
+        }
         if ev.power_strike_by.is_some() {
-            self.sound.play_power_strike(ev.power_strike_stack);
+            self.sound.play_power_strike(
+                ev.speed_level,
+                ev.power_strike_armed_breaker,
+                ev.power_strike_parry,
+            );
             return;
         }
         if ev.left_hit_puck || ev.right_hit_puck {
             self.sound.play_paddle_hit(ev.hit_intensity);
+        } else if ev.shield_bounce_by.is_some() {
+            self.sound.play_shield_bounce(ev.hit_intensity);
         } else if ev.wall_hit {
             self.sound.play_wall_hit(ev.hit_intensity);
         } else if ev.strike_armed_by == Some(Side::Left) && self.play_mode == PlayMode::HumanVsAi {
@@ -727,10 +739,10 @@ impl AirHockeyApp {
         ui.horizontal(|ui| {
             let hint = match self.play_mode {
                 PlayMode::HumanVsAi => {
-                    "LMB on contact = Power Strike (stacks on mid-air return!)  ·  SPACE pause  ·  R reset"
+                    "LMB on hit = +2 Speed  ·  SPD 20+ Click-Hit = Guard-Break Disable  ·  Own Goal Sealed after your touch"
                 }
                 PlayMode::AiVsAi => {
-                    "Autonomous AI vs AI arena  ·  Switch fighters via MATCHUP  ·  SPACE pause  ·  R reset"
+                    "Autonomous AI vs AI  ·  Alternating touches build speed until goal  ·  SPACE pause  ·  R reset"
                 }
             };
             ui.label(egui::RichText::new(hint).size(11.0).color(theme::TEXT_MUTED));
@@ -743,25 +755,30 @@ impl AirHockeyApp {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let spd = (puck_speed_pct(&self.play_env) * 100.0).round() as u32;
-                let clash_txt = if self.play_env.clash_stack > 0 {
-                    format!("CLASH ×{}  ·  ", self.play_env.clash_stack)
+                let spd_pct = (puck_speed_pct(&self.play_env) * 100.0).round() as u32;
+                let lvl = self.play_env.speed_level;
+                let breaker_tag = if self.play_env.overdrive_armed_by.is_some() {
+                    "BREAKER!  ·  "
                 } else {
-                    String::new()
+                    ""
+                };
+                let col = if self.play_env.overdrive_armed_by.is_some() {
+                    theme::AMBER
+                } else if lvl >= OVERDRIVE_SPEED_THRESHOLD {
+                    theme::NEON_GREEN
+                } else if lvl >= 10 {
+                    theme::TEXT_PRIMARY
+                } else {
+                    theme::TEXT_SECONDARY
                 };
                 ui.label(
                     egui::RichText::new(format!(
-                        "{clash_txt}PUCK {:02}%  ·  RALLY {:.1}s",
-                        spd,
+                        "{breaker_tag}SPD {lvl} ({spd_pct}%)  ·  RALLY {:.1}s",
                         self.play_env.rally_ticks as f32 / 60.0
                     ))
                     .monospace()
                     .size(10.5)
-                    .color(if self.play_env.clash_stack > 0 {
-                        theme::NEON_GREEN
-                    } else {
-                        theme::TEXT_SECONDARY
-                    }),
+                    .color(col),
                 );
             });
         });

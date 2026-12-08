@@ -80,11 +80,11 @@ pub fn load_all_brains() -> Vec<BrainFile> {
     // Sort newest updated first
     brains.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
 
-    // Seed two starter brains if directory is empty so user can immediately play, train, or pit AI vs AI
+    // Seed two fresh deep starter brains if directory is empty
     if brains.is_empty() {
         let mut rng = SmallRng::from_os_rng();
-        let b1 = BrainFile::new("VORTEX-DEEP", &[24, 16, 12], &mut rng);
-        let b2 = BrainFile::new("SPECTRE-02", &[16, 12], &mut rng);
+        let b1 = BrainFile::new("APEX-DEEP-01", &[24, 20, 12], &mut rng);
+        let b2 = BrainFile::new("TITAN-02", &[32, 24, 16], &mut rng);
         let _ = save_brain(&b1);
         let _ = save_brain(&b2);
         brains.push(b1);

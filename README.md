@@ -1,22 +1,27 @@
 # AIRHOCKEY // NEURAL
 
-A standalone native Windows 2D Air Hockey application built in Rust (`eframe` / `egui` + `rayon`) where you train neural-network AI brains at **20,000+ simulated matches per second**, save and manage multiple brains, pit them against each other in **AI vs AI** matches, explore deep telemetry graphs, and inspect every single neuron and weight live.
+A standalone native Windows 2D Air Hockey application built in Rust (`eframe` / `egui` + `rayon` + `rodio`) featuring an escalating rally-speed & Overdrive Guard-Break combat loop, procedural synthesized SFX, multi-core AdamW OpenAI-ES neural network training, live analytics graphs, and a full-viewport interactive neural weight inspector.
 
-## Highlights
+## Game Mechanics
 
-- **Sub-stepped 2D Air Hockey Physics (360 Hz)**: Crisp low-friction air-cushion glide, rounded rink corners, recessed goal pockets with goal-post ricochets, velocity-clamped mallet inertia, and responsive 1:1 mouse control.
-- **Blazing-Fast Multi-Core Neuroevolution**: Runs across all CPU threads via `rayon` (~50+ generations/sec, ~20,000+ matches/sec on modern desktops) with adaptive Gaussian mutation, BLX crossover, curriculum sparring, Hall-of-Fame self-play, and a standardized Novice/Club/Pro benchmark for honest Elo tracking.
-- **Brain Vault (Save, Create, Switch, Clone, Rename, AI vs AI)**:
-  - Portable JSON persistence stored locally in `brains/`.
-  - Create brains with multiple architecture presets (`12×8`, `16×12`, `20×16`, `24×12`), clone/branch trained models, switch active brains in one click, and pit any two brains against each other at `1×`, `2×`, or `4×` speed.
-- **Clean Matte Black + Neon Green UI (Zero Glow)**:
-  - Flat, high-contrast industrial aesthetic with progressive disclosure (visual overlays and hyperparameters tuck cleanly into popovers/drawers instead of cluttering the screen).
-- **Rich Visual Overlays**: Toggleable puck trail, flat geometric impact sparks & ripples, predicted bank-shot raycast, velocity vectors, live spatial puck heatmap, AI target intent vectors, and a corner Mini Live Brain HUD.
-- **Meaningful Analytics & Graphs**: Interactive crosshair-inspectable plots for Elo progression, Population Fitness (Best / Top 10% / Mean + spread band), Goals Scored vs Conceded & Saves, Evolution Dynamics (Diversity / Sigma / Curriculum), and a Saved Brains Elo Leaderboard.
-- **Full-Viewport Interactive Brain Inspector**:
-  - **Topology View**: Displays every neuron and every weight connection with live activations (or manual **Input Probe** sliders), thrust vector compass, and click-to-pin synapse inspection.
-  - **Weight Matrices**: Pixel-sharp heatmaps for every layer's weight matrix and bias vector with optional numeric overlays and exact hover values.
-  - **Distributions**: Weight histograms and per-layer parameter statistics (min, max, mean, std, L2 norm, sparsity).
+- **Expanded Rink & Readable Base Speed**: Larger tactical playing surface (`2.48 × 1.40` sim units) with a deliberate base puck speed (`1.78`) and zero-lag 1:1 human cursor tracking (with collision impact capped strictly to the AI's max paddle power).
+- **Alternating-Touch Rally Speedup**: Every alternating touch between players increases the rally speed level (`SPD +1`). **Wall bounces never reset the speed** — only scoring a goal resets the rally back to `SPD 0`.
+- **Perfect Click-Hit (`LMB` on Contact)**:
+  - Clicking Left Mouse Button right on puck contact triggers a **Power Strike** with heavy kinetic **hit-stop freeze frames** (`7–13` frames) and **doubles the extra speed-up (`SPD +2`)**.
+  - **Overdrive Guard-Break (`SPD 20+`)**: Landing a Click-Hit at `SPD 20+` arms an **Overdrive Breaker**. If the opponent fails to counter with their own Click-Hit Parry, their paddle is **DISABLED for 2.6 seconds** (puck phases straight through it!). Landing the counter Click-Hit triggers a **Clash Parry**, escalating speed further and flipping the Breaker right back!
+- **Own-Goal Shield Wall**: Whenever the last player to touch the puck is the owner of a goal, that goal mouth seals into a solid wall — preventing accidental own-goals and opening up creative back-wall bank plays.
+
+## AI Architecture & Training
+
+- **20 Tactical Canonical Inputs → 3 Outputs (`VEL X`, `VEL Y`, `STRIKE`)**:
+  - Includes bounce-aware predicted wall intercepts (`INTCPT Y`, `GOAL Y`), contact urgency (`ETA HIT`), rally speed level (`SPD LVL`), incoming Breaker alert (`BREAKER`), cooldown readiness, and disabled-player state.
+  - Fast Padé `fast_tanh` zero-allocation forward pass supporting deep 3-layer networks up to 128 neurons wide:
+    - `16×12 COMPACT` (~580p) · `24×16 STD` (~955p) · `24×20×12 DEEP` (~1,295p) · `32×24×16 ULTRA` (~1,915p) · `48×32×20 TITAN` (~3,300p).
+- **Multi-Core AdamW OpenAI-ES + Common Random Numbers**:
+  - Evaluates antithetic pairs in parallel across all CPU cores via `rayon` on an 8-scenario curriculum (open-corner sniping, corner defense, steep wall banks, center face-offs, high-speed Click-Hit drills, lethal `SPD 20+` Breaker Parry survival, Disabled-Enemy Punish drills, and Hall-of-Fame self-play).
+  - Three training presets: `RAPID`, `BALANCED`, and `PRO DEEP`.
+- **Procedural Audio (`rodio`)**: Tactile mallet clacks, rail tocks, own-goal shield pings, speed-escalating kinetic Power-Strike booms, Guard-Break shatter sweeps, and goal chimes — zero external audio files.
+- **Clean Matte Black + Neon Green UI (Zero Glow)**: Decluttered 4-tab layout (`PLAY`, `TRAIN`, `ANALYTICS`, `BRAIN`), Brain Vault modal (create, save, switch, clone, rename, **AI vs AI** matches), toggleable visual overlays, crosshair-inspectable telemetry charts, and a full-viewport interactive Brain Inspector showing every neuron and weight.
 
 ## Build & Run (Windows)
 
@@ -27,7 +32,7 @@ cargo build --release
 .\target\release\ai-airhockey-game.exe
 ```
 
-Run tests (includes a release-mode multi-core training benchmark):
+Run tests & deep-brain benchmark:
 
 ```powershell
 cargo test --release -- --nocapture

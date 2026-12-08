@@ -38,8 +38,8 @@ impl Default for BrainInspectorState {
             show_matrix_numbers: false,
             selected_neuron: None,
             probe_inputs: [
-                -0.25, 0.0, 0.0, 0.0, -0.35, 0.15, -0.55, 0.12, -0.10, 0.15, -0.25, 0.35, -0.10,
-                1.0, 0.0, 1.0,
+                -0.25, 0.0, 0.0, 0.0, -0.35, 0.15, -0.55, 0.12, -0.10, 0.15, -0.25, 0.18, 0.22,
+                0.75, 0.35, -0.10, 0.50, 0.0, 1.0, 0.0,
             ],
             dist_layer_filter: None,
         }
